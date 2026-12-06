@@ -6,6 +6,7 @@ mod bulkhead;
 mod cancel;
 mod clock;
 mod exec;
+mod gcra;
 mod invalid;
 mod limit;
 mod outcome;
@@ -17,6 +18,11 @@ pub use breaker::{BreakerState, CircuitBreaker};
 pub use bulkhead::{Bulkhead, Permit};
 pub use cancel::{CancelFlag, Cancellation};
 pub use clock::{Clock, ManualClock, SystemClock};
+pub use gcra::{
+    GcraRateLimiter, InMemoryRateLimitStore, ManualWallClock, Quota, RateLimit, RateLimitError,
+    RateLimitSleeper, RateLimitStore, RateLimitStoreError, StoreFuture, SystemWallClock,
+    TooManyAttempts, WallClock, YieldSleeper,
+};
 pub use invalid::InvalidPolicy;
 pub use limit::RateLimiter;
 pub use neotales_retry::{Delay, RetryPolicy};
