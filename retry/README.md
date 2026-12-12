@@ -2,118 +2,89 @@
 
 An immutable retry policy with fixed, exponential, and jittered backoff.
 
-By [x0craft](https://github.com/x0craft).
-
 [![Neotales](https://github.com/neotales/brand/raw/main/assets/logo.png)](https://github.com/neotales/rs-retry)
 
-<!-- badges: crates.io, docs.rs, CI. Add once the first version exists. -->
+[![crates.io](https://img.shields.io/crates/v/neotales-retry.svg)](https://crates.io/crates/neotales-retry) [![docs.rs](https://docs.rs/neotales-retry/badge.svg)](https://docs.rs/neotales-retry) [![CI](https://github.com/neotales/rs-retry/actions/workflows/ci.yml/badge.svg)](https://github.com/neotales/rs-retry/actions/workflows/ci.yml)
 
-## Install 📦
+By [x0craft](https://github.com/x0craft).
+
+## Install
 
 ```sh
 cargo add neotales-retry
 ```
 
-## What you can do 🔁
+## What you can do
 
-**Retry with a fixed delay.** `max_attempts` counts the first try, so `3` means one try and at most two retries. The sleeper receives each wait; pass `std::thread::sleep` to actually block.
+**Retry a transient failure.** 🔁 `run_simple` sleeps on the current thread. The attempt cap includes the first call.
 
 ```rust
 use std::time::Duration;
-
 use neotales_retry::{Delay, RetryPolicy};
 
-let policy = RetryPolicy::new(3, Delay::Fixed(Duration::from_millis(50)))
-    .expect("three attempts");
-let mut attempts = 0;
-let result: Result<&str, &str> = policy.run_with_sleeper(
-    || {
-        attempts += 1;
-        if attempts < 3 { Err("not yet") } else { Ok("done") }
-    },
-    |_| true,
-    || 0,
-    // A stand-in sleeper: it returns at once, so the example never waits.
-    |_| {},
-);
+let policy = RetryPolicy::new(3, Delay::Fixed(Duration::from_millis(1))).unwrap();
+let mut replies = [Err("busy"), Ok("done")].into_iter();
+let result = policy.run_simple(|| replies.next().unwrap(), |error| *error == "busy");
 assert_eq!(result, Ok("done"));
 ```
 
-**Back off exponentially within a budget.** The delay doubles from `base` and stops growing at `max`. `with_budget` refuses another attempt once the elapsed time is gone; it never cancels an attempt already in flight.
+**Respect a server's minimum wait.** `RetryAfter` takes the larger of the policy delay and the server minimum without changing backoff state.
+This test records waits instead of sleeping. `RetryOptions::default()` uses thread sleeping.
 
 ```rust
 use std::time::Duration;
+use neotales_retry::{Delay, RetryDecision, RetryOptions, RetryPolicy};
 
-use neotales_retry::{Delay, RetryPolicy};
-
-let policy = RetryPolicy::new(
-    5,
-    Delay::Exponential {
-        base: Duration::from_millis(10),
-        max: Duration::from_millis(200),
-    },
-)
-.expect("five attempts")
-.with_budget(Duration::from_secs(10));
+let ms = Duration::from_millis;
+let policy = RetryPolicy::new(3, Delay::Exponential { base: ms(10), max: ms(100) }).unwrap();
 let mut waits = Vec::new();
-let mut observed = Vec::new();
-let result: Result<(), &str> = policy.run_with_sleeper_and_observer(
-    || Err("down"),
-    |_| true,
-    || 0,
-    |wait| waits.push(wait),
-    // The attempt number that failed and the wait that follows it.
-    |attempt, wait| observed.push((attempt, wait)),
+let report = policy.run_report(
+	|| Err::<(), _>("busy"),
+	|_, attempt, _| {
+		if attempt == 1 { RetryDecision::RetryAfter(ms(80)) } else { RetryDecision::Retry }
+	},
+	RetryOptions::default().with_sleeper(|wait| waits.push(wait)),
 );
-assert!(result.is_err());
-assert_eq!(waits.len(), 4);
-assert_eq!(observed.len(), 4);
-assert_eq!(observed[0], (1, Duration::from_millis(10)));
+assert_eq!(waits, [ms(80), ms(20)]);
+assert_eq!(report.outcome, Err("busy"));
+assert_eq!(report.attempts, 3);
 ```
 
-**Spread retries with jitter.** `JitteredExponential` draws the next wait between `base` and three times the previous wait, so concurrent callers stop retrying in lockstep. The caller supplies the random source.
+**Inspect full-jitter delays.** Supply uniform `u64` draws in production. These deterministic test inputs select each ceiling.
 
 ```rust
 use std::time::Duration;
-
 use neotales_retry::{Delay, RetryPolicy};
 
-let policy = RetryPolicy::new(
-    3,
-    Delay::JitteredExponential {
-        base: Duration::from_millis(10),
-        max: Duration::from_millis(100),
-    },
-)
-.expect("three attempts");
-let mut waits = Vec::new();
-let _ = policy.run_with_sleeper(
-    || Err::<(), _>("down"),
-    |_| true,
-    || 42,
-    |wait| waits.push(wait),
-);
-assert_eq!(waits.len(), 2);
+let ms = Duration::from_millis;
+let policy = RetryPolicy::new(3, Delay::FullJitter { base: ms(10), max: ms(100) }).unwrap();
+let mut delays = policy.delays();
+assert_eq!(delays.next_delay(|| u64::MAX), ms(10));
+assert_eq!(delays.next_delay(|| u64::MAX), ms(20));
 ```
 
-The asynchronous path is `run_async`, which takes a sleeper that returns a future. The crate has no runtime and spawns nothing, so dropping the returned future is how a caller stops waiting.
+**Drive an async retry.** Your executor polls the future and your timer supplies the waits.
+This test uses ready futures and polls to completion without a runtime. Dropping the future stops waiting, not external side effects.
 
 ```rust
-use std::time::Duration;
+use std::{future::{Future, ready}, pin::pin, task::{Context, Poll, Waker}, time::Duration};
+use neotales_retry::{Delay, RetryDecision, RetryOptions, RetryPolicy};
 
-use neotales_retry::{Delay, RetryPolicy};
-
-async fn fetch() -> Result<&'static str, &'static str> {
-    RetryPolicy::new(3, Delay::Fixed(Duration::from_millis(20)))
-        .expect("three attempts")
-        .run_async(|| async { Ok("done") }, |_| true, || 0, |_| async {})
-        .await
-}
-
-// The future is built here; the reader's executor drives it.
-let _ = fetch();
+let policy = RetryPolicy::new(2, Delay::Fixed(Duration::ZERO)).unwrap();
+let mut replies = [Err("busy"), Ok("done")].into_iter();
+let mut future = pin!(policy.run_async_report(
+	|| ready(replies.next().unwrap()),
+	|_, _, _| RetryDecision::Retry,
+	RetryOptions::default().with_sleeper(|_| ready(())),
+));
+let mut cx = Context::from_waker(Waker::noop());
+let Poll::Ready(report) = future.as_mut().poll(&mut cx) else {
+	panic!("test futures must complete on this poll");
+};
+assert_eq!(report.outcome, Ok("done"));
+assert_eq!(report.attempts, 2);
 ```
 
 ## Licence
 
-[MIT](LICENSE.md)
+[MIT](https://github.com/neotales/rs-retry/blob/dev/LICENSE.md)

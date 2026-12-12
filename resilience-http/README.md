@@ -2,21 +2,22 @@
 
 HTTP classification and replay checks for a retry decision.
 
-By [x0craft](https://github.com/x0craft).
-
 [![Neotales](https://github.com/neotales/brand/raw/main/assets/logo.png)](https://github.com/neotales/rs-retry)
 
-<!-- badges: crates.io, docs.rs, CI. Add once the first version exists. -->
+[![crates.io](https://img.shields.io/crates/v/neotales-resilience-http.svg)](https://crates.io/crates/neotales-resilience-http) [![docs.rs](https://docs.rs/neotales-resilience-http/badge.svg)](https://docs.rs/neotales-resilience-http) [![CI](https://github.com/neotales/rs-retry/actions/workflows/ci.yml/badge.svg)](https://github.com/neotales/rs-retry/actions/workflows/ci.yml)
 
-## Install 📦
+By [x0craft](https://github.com/x0craft).
+
+## Install
 
 ```sh
-cargo add neotales-resilience-http
+cargo add neotales-resilience-http http@1
 ```
 
-## What you can do 🌐
+## What you can do
 
-**Ask whether a status is worth retrying.** `408`, `429`, and every `5xx` are retryable. `400`, `404`, and the rest are not.
+**Classify a response status.** 🌐 `408`, `429`, and every `5xx` are retryable.
+Retryable status, method idempotency, and body rewindability are separate checks.
 
 ```rust
 use http::StatusCode;
@@ -28,7 +29,8 @@ assert!(!retry_status(StatusCode::BAD_REQUEST));
 assert!(!retry_status(StatusCode::NOT_FOUND));
 ```
 
-**Read `Retry-After` against your own clock.** The header is delta-seconds or an HTTP-date. The caller supplies the current time and the longest wait it will accept, so the crate reads no clock and never logs the header text.
+**Cap a server's requested wait.** `retry_after` accepts delta-seconds or an HTTP-date and caps the wait at `max`.
+Missing or invalid headers return `None`. The caller supplies the current time.
 
 ```rust
 use std::time::{Duration, SystemTime};
@@ -37,14 +39,15 @@ use http::HeaderValue;
 use neotales_resilience_http::retry_after;
 
 let wait = retry_after(
-    Some(&HeaderValue::from_static("120")),
-    SystemTime::now(),
-    Duration::from_secs(30),
+	Some(&HeaderValue::from_static("120")),
+	SystemTime::now(),
+	Duration::from_secs(30),
 );
 assert_eq!(wait, Some(Duration::from_secs(30)));
 ```
 
-**Decide whether the body can be sent again.** `GET`, `HEAD`, `OPTIONS`, `TRACE`, `PUT`, and `DELETE` pass when the caller reports the body as rewindable. `POST`, `PATCH`, `CONNECT`, and unknown methods do not.
+**Check method and body replay safety.** `may_retry_method` accepts `GET`, `HEAD`, `OPTIONS`, `TRACE`, `PUT`, and `DELETE` only with a rewindable body.
+`POST`, `PATCH`, `CONNECT`, and unknown methods return `false`. You supply the body's rewindability.
 
 ```rust
 use http::Method;
@@ -59,4 +62,4 @@ The crate sends no request and owns no retry loop. Pass its answers into the pre
 
 ## Licence
 
-[MIT](LICENSE.md)
+[MIT](https://github.com/neotales/rs-retry/blob/dev/LICENSE.md)
