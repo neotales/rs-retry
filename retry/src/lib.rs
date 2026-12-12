@@ -221,7 +221,7 @@ impl<R, S, O> RetryOptions<R, S, O> {
 // The same decision state drives synchronous and asynchronous executions.
 struct Cursor {
     policy: RetryPolicy,
-    started: Instant,
+    started: Option<Instant>,
     attempts: u32,
     delays: DelaySequence,
 }
@@ -230,14 +230,15 @@ impl Cursor {
     fn new(policy: RetryPolicy) -> Self {
         Self {
             policy,
-            started: Instant::now(),
+            started: policy.budget.map(|_| Instant::now()),
             attempts: 0,
             delays: policy.delays(),
         }
     }
 
     fn spent(&self) -> bool {
-        self.policy.budget_spent(self.started)
+        self.started
+            .is_some_and(|started| self.policy.budget_spent(started))
     }
 
     fn start_attempt(&mut self) {
@@ -258,9 +259,13 @@ impl Cursor {
     }
 
     fn fits(&self, wait: Duration) -> bool {
-        self.policy
-            .budget
-            .is_none_or(|budget| self.started.elapsed().saturating_add(wait) < budget)
+        self.policy.budget.is_none_or(|budget| {
+            self.started
+                .expect("budget has a start")
+                .elapsed()
+                .saturating_add(wait)
+                < budget
+        })
     }
 
     fn decide<E>(

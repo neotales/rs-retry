@@ -24,7 +24,10 @@ pub struct Cancellation {
     listeners: Mutex<Listeners>,
 }
 
-type Listener = Arc<dyn Fn() + Send + Sync>;
+enum Listener {
+    Callback(Arc<dyn Fn() + Send + Sync>),
+    Waker(Waker),
+}
 
 #[derive(Default)]
 struct Listeners {
@@ -57,7 +60,10 @@ impl Cancellation {
             std::mem::take(&mut *listeners).slots
         };
         for (_, listener) in listeners.into_iter().flatten() {
-            let _ = catch_unwind(AssertUnwindSafe(move || listener()));
+            let _ = catch_unwind(AssertUnwindSafe(move || match listener {
+                Listener::Callback(callback) => callback(),
+                Listener::Waker(waker) => waker.wake(),
+            }));
         }
     }
 
@@ -118,7 +124,7 @@ mod tests {
             .listen(Arc::new(|| panic!("injected listener panic")))
             .unwrap();
         let counter = calls.clone();
-        let listener: Listener = Arc::new(move || {
+        let listener: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
             counter.fetch_add(1, Ordering::SeqCst);
         });
         let weak = Arc::downgrade(&listener);
@@ -171,6 +177,37 @@ mod tests {
                 .slots
                 .iter()
                 .all(Option::is_none)
+        );
+    }
+
+    #[test]
+    fn direct_wakers_wake_outside_lock_and_panics_do_not_skip_callbacks() {
+        struct Panics;
+        impl Wake for Panics {
+            fn wake(self: Arc<Self>) {
+                panic!("injected waker panic");
+            }
+        }
+        let cancel = Arc::new(Cancellation::new());
+        let mut first = WakerRegistration::default();
+        first.update_waker(&cancel, &Waker::from(Arc::new(Panics)));
+        let mut second = WakerRegistration::default();
+        second.update_waker(
+            &cancel,
+            &Waker::from(Arc::new(ReentrantWake(cancel.clone()))),
+        );
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        let _callback = cancel.listen(Arc::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        }));
+        cancel.cancel();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let generation = crate::sync_util::lock(&cancel.listeners).generation;
+        second.update_waker(&cancel, Waker::noop());
+        assert_eq!(
+            crate::sync_util::lock(&cancel.listeners).generation,
+            generation
         );
     }
 
@@ -243,6 +280,10 @@ impl fmt::Debug for Cancellation {
 
 impl Cancellation {
     pub(crate) fn listen(&self, listener: Arc<dyn Fn() + Send + Sync>) -> Option<Registration<'_>> {
+        self.register(Listener::Callback(listener))
+    }
+
+    fn register(&self, listener: Listener) -> Option<Registration<'_>> {
         if self.is_cancelled() {
             return None;
         }
@@ -307,7 +348,31 @@ pub(crate) struct WakerRegistration<'a> {
 
 impl<'a> WakerRegistration<'a> {
     pub(crate) fn update(&mut self, cancel: &'a Cancellation, waker: &Waker) {
-        self.update_with(cancel, waker, || {});
+        self.update_waker(cancel, waker);
+    }
+
+    pub(crate) fn update_waker(&mut self, cancel: &'a Cancellation, waker: &Waker) {
+        if cancel.is_cancelled() {
+            return;
+        }
+        if let Some(registration) = &self.registration {
+            let mut listeners = crate::sync_util::lock(&cancel.listeners);
+            if std::ptr::eq(registration.cancellation, cancel)
+                && let Some(Some((generation, Listener::Waker(old)))) =
+                    listeners.slots.get_mut(registration.index)
+                && *generation == registration.generation
+            {
+                if old.will_wake(waker) {
+                    return;
+                }
+                let old = std::mem::replace(old, waker.clone());
+                drop(listeners);
+                drop(old);
+                return;
+            }
+        }
+        self.registration = cancel.register(Listener::Waker(waker.clone()));
+        self.waker = None;
     }
 
     pub(crate) fn update_with(

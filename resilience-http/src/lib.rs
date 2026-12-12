@@ -46,8 +46,9 @@ pub fn retry_after(
     let wait = if text.bytes().all(|byte| byte.is_ascii_digit()) {
         Duration::from_secs(parse_delta_seconds(text))
     } else {
-        let at = parse_http_date(text, unix_nanos(now))?;
-        let elapsed = (at * 1_000_000_000 - unix_nanos(now)).max(0);
+        let now = unix_nanos(now);
+        let at = parse_http_date(text, now)?;
+        let elapsed = (i128::from(at) * 1_000_000_000 - now).max(0);
         let nanos = u128::try_from(elapsed).ok()?.min(Duration::MAX.as_nanos());
         Duration::new(
             u64::try_from(nanos / 1_000_000_000).ok()?,
@@ -109,14 +110,14 @@ fn unix_nanos(time: SystemTime) -> i128 {
 ///
 /// The preferred form is IMF-fixdate. The two obsolete forms, RFC 850 and
 /// asctime, are still emitted by deployed servers, so they are accepted.
-fn parse_http_date(value: &str, now: i128) -> Option<i128> {
+fn parse_http_date(value: &str, now: i128) -> Option<i64> {
     parse_imf_fixdate(value)
         .or_else(|| parse_rfc850(value, now))
         .or_else(|| parse_asctime(value))
 }
 
 /// Parses `Sun, 06 Nov 1994 08:49:37 GMT`.
-fn parse_imf_fixdate(value: &str) -> Option<i128> {
+fn parse_imf_fixdate(value: &str) -> Option<i64> {
     let (weekday, rest) = value.split_once(", ")?;
     if !is_short_weekday(weekday) {
         return None;
@@ -133,7 +134,7 @@ fn parse_imf_fixdate(value: &str) -> Option<i128> {
 }
 
 /// Parses `Sunday, 06-Nov-94 08:49:37 GMT`.
-fn parse_rfc850(value: &str, now: i128) -> Option<i128> {
+fn parse_rfc850(value: &str, now: i128) -> Option<i64> {
     let (weekday, rest) = value.split_once(", ")?;
     if ![
         "Monday",
@@ -165,29 +166,28 @@ fn parse_rfc850(value: &str, now: i128) -> Option<i128> {
     let (now_year, now_month, now_day) = civil_from_days(now_seconds.div_euclid(SECONDS_PER_DAY));
     // Pick the century centered on now, then compare the exact timestamp at
     // the +50-calendar-year boundary (rather than a fixed number of days).
-    let mut year = (now_year + 50).div_euclid(100) * 100 + short_year;
+    let mut year = (now_year + 50).div_euclid(100) * 100 + i128::from(short_year);
     if year > now_year + 50 {
         year -= 100;
     }
-    let boundary = (days_from_civil(now_year + 50, now_month, now_day) * SECONDS_PER_DAY
+    let boundary = (wide_days_from_civil(now_year + 50, now_month, now_day) * SECONDS_PER_DAY
         + now_seconds.rem_euclid(SECONDS_PER_DAY))
         * 1_000_000_000
         + now.rem_euclid(1_000_000_000);
     // Calculate the candidate before calendar validation: Feb 29 can be valid
     // in the resolved century even when invalid in the provisional century.
-    let candidate = (days_from_civil(year, month, day) * SECONDS_PER_DAY
-        + clock.0 * 3_600
-        + clock.1 * 60
-        + clock.2)
+    let candidate = (wide_days_from_civil(year, i128::from(month), i128::from(day))
+        * SECONDS_PER_DAY
+        + i128::from(clock.0 * 3_600 + clock.1 * 60 + clock.2))
         * 1_000_000_000;
     if candidate > boundary {
         year -= 100;
     }
-    civil_seconds(year, month, day, clock)
+    civil_seconds(i64::try_from(year).ok()?, month, day, clock)
 }
 
 /// Parses `Sun Nov  6 08:49:37 1994`.
-fn parse_asctime(value: &str) -> Option<i128> {
+fn parse_asctime(value: &str) -> Option<i64> {
     if value.len() != 24 || !value.is_ascii() {
         return None;
     }
@@ -224,7 +224,7 @@ fn civil_from_days(days: i128) -> (i128, i128, i128) {
 ///
 /// Every field is range-checked, so an impossible date such as `31 Feb` is
 /// rejected instead of silently rolled over into March.
-fn civil_seconds(year: i128, month: i128, day: i128, clock: (i128, i128, i128)) -> Option<i128> {
+fn civil_seconds(year: i64, month: i64, day: i64, clock: (i64, i64, i64)) -> Option<i64> {
     let (hour, minute, second) = clock;
     if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
         return None;
@@ -232,7 +232,23 @@ fn civil_seconds(year: i128, month: i128, day: i128, clock: (i128, i128, i128)) 
     if day > days_in_month(year, month) || hour > 23 || minute > 59 || second > 60 {
         return None;
     }
-    Some(days_from_civil(year, month, day) * SECONDS_PER_DAY + hour * 3_600 + minute * 60 + second)
+    if !(0..=9999).contains(&year) {
+        return None;
+    }
+    // Validated four-digit years and two-digit clock fields fit in i64,
+    // including the day before year zero and a leap second.
+    Some(days_from_civil(year, month, day) * 86_400 + hour * 3_600 + minute * 60 + second)
+}
+
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    debug_assert!((0..=9999).contains(&year));
+    let year = year - i64::from(month <= 2);
+    let era = year.div_euclid(400);
+    let year_of_era = year - era * 400;
+    let month_of_year = (month + 9) % 12;
+    let day_of_year = (153 * month_of_year + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
 }
 
 /// Days from the Unix epoch to a civil date.
@@ -242,7 +258,7 @@ fn civil_seconds(year: i128, month: i128, day: i128, clock: (i128, i128, i128)) 
 /// Inputs come only from width-checked fields or a `SystemTime`-derived year.
 /// Even a u64-second `SystemTime` spans less than 10^12 years, leaving ample
 /// i128 headroom for both calendar arithmetic and the nanosecond conversion.
-fn days_from_civil(year: i128, month: i128, day: i128) -> i128 {
+fn wide_days_from_civil(year: i128, month: i128, day: i128) -> i128 {
     let year = if month <= 2 { year - 1 } else { year };
     let era = if year >= 0 { year } else { year - 399 } / 400;
     let year_of_era = year - era * 400;
@@ -253,7 +269,7 @@ fn days_from_civil(year: i128, month: i128, day: i128) -> i128 {
 }
 
 /// The number of days in a month, honouring the Gregorian leap year rule.
-fn days_in_month(year: i128, month: i128) -> i128 {
+fn days_in_month(year: i64, month: i64) -> i64 {
     match month {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
         4 | 6 | 9 | 11 => 30,
@@ -264,12 +280,12 @@ fn days_in_month(year: i128, month: i128) -> i128 {
 }
 
 /// Whether `year` is a leap year in the proleptic Gregorian calendar.
-fn is_leap_year(year: i128) -> bool {
+fn is_leap_year(year: i64) -> bool {
     (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
 }
 
 /// Parses `HH:MM:SS` into its three fields without range-checking them.
-fn parse_clock(value: &str) -> Option<(i128, i128, i128)> {
+fn parse_clock(value: &str) -> Option<(i64, i64, i64)> {
     let mut parts = value.split(':');
     let hour = parse_digits(parts.next()?, 2)?;
     let minute = parse_digits(parts.next()?, 2)?;
@@ -281,7 +297,7 @@ fn parse_clock(value: &str) -> Option<(i128, i128, i128)> {
 }
 
 /// Parses a non-empty run of ASCII digits as a number.
-fn parse_digits(value: &str, width: usize) -> Option<i128> {
+fn parse_digits(value: &str, width: usize) -> Option<i64> {
     if value.len() != width || !value.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
     }
@@ -289,12 +305,12 @@ fn parse_digits(value: &str, width: usize) -> Option<i128> {
 }
 
 /// The month number for a three-letter English month name.
-fn month_number(name: &str) -> Option<i128> {
+fn month_number(name: &str) -> Option<i64> {
     const MONTHS: [&str; 12] = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ];
     let index = MONTHS.iter().position(|month| *month == name)?;
-    i128::try_from(index).ok().map(|index| index + 1)
+    i64::try_from(index).ok().map(|index| index + 1)
 }
 
 /// The day-of-week names HTTP servers send in a date.

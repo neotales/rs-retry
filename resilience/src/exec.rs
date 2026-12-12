@@ -31,6 +31,32 @@ struct HedgeWake {
     queue: Arc<HedgeQueue>,
 }
 
+// A first poll must receive a durable waker: replacing it after Pending
+// requires re-polling arbitrary user code. Defer the queue, not this bridge.
+struct PrimaryWake {
+    parent: Waker,
+    state: Mutex<(bool, Option<Arc<HedgeWake>>)>,
+}
+
+impl Wake for PrimaryWake {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        let target = {
+            let mut state = crate::sync_util::lock(&self.state);
+            state.0 = true;
+            state.1.clone()
+        };
+        if let Some(target) = target {
+            target.wake_by_ref();
+        } else {
+            self.parent.wake_by_ref();
+        }
+    }
+}
+
 struct HedgeQueue {
     ready: Mutex<VecDeque<usize>>,
     parent: Mutex<Arc<Waker>>,
@@ -864,15 +890,66 @@ where
     Sleep: FnMut(Duration) -> SleepFut,
     SleepFut: Future<Output = ()>,
 {
-    let mut started = 0_u32;
+    let wake = Arc::new(PrimaryWake {
+        parent: std::future::poll_fn(|cx| Poll::Ready(cx.waker().clone())).await,
+        state: Mutex::new((false, None)),
+    });
+    let primary_waker = Waker::from(wake.clone());
+    let mut primary = pin!(async {
+        let branch = frame.branch(false);
+        dispatch_async(policies, index + 1, &branch).await
+    });
+    let first = std::future::poll_fn(|cx| {
+        if frame.hedge_budget.get() == 0 {
+            cx.waker().wake_by_ref();
+            return Poll::Pending;
+        }
+        frame.hedge_budget.set(frame.hedge_budget.get() - 1);
+        Poll::Ready(
+            primary
+                .as_mut()
+                .poll(&mut Context::from_waker(&primary_waker)),
+        )
+    })
+    .await;
+    let primary_pending = first.is_pending();
+    let mut last = match first {
+        Poll::Ready(outcome) => {
+            if stops_hedge(&frame.classifier, &outcome) || hedge.max == 1 {
+                return outcome.with_attempts(frame.attempts.get());
+            }
+            Some(outcome)
+        }
+        Poll::Pending => None,
+    };
+    let mut started = 1_u32;
     let mut inflight = HedgeSet {
         attempts: Vec::new(),
         queue: None,
         active: 0,
     };
+    if primary_pending {
+        std::future::poll_fn(|cx| {
+            inflight.update_parent(cx.waker());
+            Poll::Ready(())
+        })
+        .await;
+        let queue = inflight.queue.as_ref().expect("initialized queue").clone();
+        let attempt = HedgeAttempt::new(Box::pin(primary), 0, queue.clone());
+        let mut state = crate::sync_util::lock(&wake.state);
+        attempt.wake.ready.store(state.0, Ordering::Release);
+        if state.0 {
+            crate::sync_util::lock(&queue.ready).push_back(0);
+        }
+        state.1 = Some(attempt.wake.clone());
+        drop(state);
+        inflight.attempts.push(attempt);
+        inflight.active = 1;
+    }
     let mut waiting: Option<DelayFut<'_>> = None;
-    let mut last = None;
+    let mut first_poll = true;
     std::future::poll_fn(|cx| {
+        let skip_ready = std::mem::replace(&mut first_poll, false);
         poll_hedges(
             cx,
             policies,
@@ -883,6 +960,7 @@ where
             &mut inflight,
             &mut waiting,
             &mut last,
+            skip_ready,
         )
     })
     .await
@@ -899,6 +977,7 @@ fn poll_hedges<'a, T, E, Make, Fut, C, O, R, Sleep, SleepFut>(
     inflight: &mut HedgeSet<'a, T, E>,
     waiting: &mut Option<DelayFut<'a>>,
     last: &mut Option<Outcome<T, E>>,
+    skip_ready: bool,
 ) -> Poll<Outcome<T, E>>
 where
     Make: FnMut(&CancelFlag<'_>) -> Fut,
@@ -910,26 +989,7 @@ where
     SleepFut: Future<Output = ()> + 'a,
 {
     inflight.update_parent(cx.waker());
-    if *started == 0 {
-        if frame.hedge_budget.get() == 0 {
-            cx.waker().wake_by_ref();
-            return Poll::Pending;
-        }
-        frame.hedge_budget.set(frame.hedge_budget.get() - 1);
-        *started = 1;
-        let queue = inflight.queue.as_ref().expect("initialized queue").clone();
-        crate::sync_util::lock(&queue.ready).push_back(0);
-        inflight.attempts.push(HedgeAttempt::new(
-            Box::pin(async move {
-                let branch = frame.branch(false);
-                dispatch_async(policies, index + 1, &branch).await
-            }),
-            0,
-            queue,
-        ));
-        inflight.active = 1;
-    }
-    if let Some(outcome) = take_ready(cx, frame, inflight, last) {
+    if !skip_ready && let Some(outcome) = take_ready(cx, frame, inflight, last) {
         inflight.clear();
         *waiting = None;
         return Poll::Ready(outcome.with_attempts(frame.attempts.get()));
