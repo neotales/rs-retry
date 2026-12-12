@@ -31,6 +31,12 @@ try {
   const sha = "a".repeat(40);
   const digest = "b".repeat(64);
   const pinCases: [string, string, boolean, RegExp?][] = [
+    ["bare CR after comment", "# safe comment\r- uses: actions/checkout@v4", false, /not pinned to a 40-character commit SHA/],
+    ["bare CR after pinned action", `uses: actions/checkout@${sha} # v7\r- uses: actions/checkout@v4`, false, /not pinned to a 40-character commit SHA/],
+    ["flow alias after opening bracket", "needs: [*job]", false, /unsupported YAML/],
+    ["flow alias after comma", "os: [ubuntu-latest,*job]", false, /unsupported YAML/],
+    ["unquoted flow double star", "branches: [**]", false, /unsupported YAML/],
+    ["valid flow globs", 'tags: [v*]\nbranches: [release/*, "**"]', true],
     ["verbatim tag", "name: !<tag:yaml.org,2002:str> Demo", false, /unsupported YAML/],
     ["non-ASCII anchor", "name: &α Demo", false, /unsupported YAML/],
     ["non-ASCII alias", "name: *α", false, /unsupported YAML/],

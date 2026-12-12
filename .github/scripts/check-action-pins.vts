@@ -59,7 +59,7 @@ function main(): number {
   let pins = 0;
 
   for (const filePath of files) {
-    const lines = readFileSync(filePath, "utf8").split(/\r?\n/);
+    const lines = readFileSync(filePath, "utf8").split(/\r\n|[\r\n]/);
     let scalarIndent: number | null = null;
     let stepsIndent: number | null = null;
     for (let i = 0; i < lines.length; i++) {
@@ -100,7 +100,7 @@ function main(): number {
           (/[\[\]]/.test(structure) && !safeFlow) ||
           /:[ \t]|:$/.test(valueStructure) ||
           /^%/.test(text) ||
-          /(?:^|[ \t]|:[ \t]|-[ \t])(?:!|&[^ \t\r\n]|\*[^ \t\r\n]|\?(?:[ \t]|$|:)|<<:)/.test(unquoted) ||
+          /(?:^|[ \t,\[]|:[ \t]|-[ \t])(?:!|&[^ \t\r\n]|\*[^ \t\r\n]|\?(?:[ \t]|$|:)|<<:)/.test(unquoted) ||
           /^(?:-[ \t]+)?["'].*["'][ \t]*:/.test(text)) {
         errors.push(`${filePath}:${lineNumber}: unsupported YAML structure; use safe block YAML`);
         continue;
