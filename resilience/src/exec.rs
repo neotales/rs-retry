@@ -341,7 +341,13 @@ where
                 .deadline
                 .is_some_and(|deadline| frame.clock.now() >= deadline)
             {
-                return Ok(timed_out(&frame.classifier, frame.attempts.get()));
+                // Detection belongs to the effective (possibly inherited)
+                // deadline, not necessarily the nearest timeout wrapper.
+                frame.observation().set(Some(frame.owner));
+                return Ok(Outcome::TimedOut {
+                    class: Class::Unhandled,
+                    attempt: frame.attempts.get(),
+                });
             }
             let outcome = dispatch_sync(policies, index + 1, frame);
             split_retry(frame, outcome)
@@ -538,8 +544,8 @@ where
         });
         let mut registration = WakerRegistration::default();
         std::future::poll_fn(|cx| {
-            // One budget across the entire tree, not 32 launches per nested
-            // hedge scope (which would still grow exponentially in one poll).
+            // Bound launches and ready-branch polls across the execution tree
+            // for this executor tick.
             frame.hedge_budget.set(32);
             frame.hedge_poll_budget.set(32);
             frame.scan_pending.set(false);
@@ -836,6 +842,7 @@ where
     };
     let raced = race(inner, &timer, &scope.interrupted, &scope.scan_pending).await;
     match raced {
+        Ok(outcome) if frame.interrupted.get() => outcome,
         Ok(outcome) => apply_sync_timeout_async(&scope, outcome),
         Err(()) => timeout_won(frame),
     }
@@ -1108,7 +1115,7 @@ where
         *waiting = None;
         return Poll::Ready(outcome.with_attempts(frame.attempts.get()));
     }
-    if frame.cancellation.is_cancelled() || frame.interrupted.get() {
+    if hedge_interrupted(cx, frame) {
         if frame.scan_pending.get() {
             return Poll::Pending;
         }
@@ -1154,11 +1161,11 @@ where
         );
         // Do not re-poll already-Pending branches for each ready hedge timer.
         let result = next.poll(false);
+        let interrupted = hedge_interrupted(cx, frame);
         match result {
             Poll::Ready(outcome)
                 if matches!(outcome, Outcome::Success { .. })
-                    || (!(frame.cancellation.is_cancelled() || frame.interrupted.get())
-                        && stops_hedge(&frame.classifier, &outcome)) =>
+                    || (!interrupted && stops_hedge(&frame.classifier, &outcome)) =>
             {
                 drop(next);
                 inflight.clear();
@@ -1170,8 +1177,8 @@ where
         // Slots never move: notifications carry stable indices. Completed
         // slots retain no future, payload or branch-local deadline.
         inflight.attempts.push(next);
-        if frame.cancellation.is_cancelled() {
-            // Cancellation may have arrived inside the just-polled branch.
+        if interrupted {
+            // Cancellation or a timer may have fired inside this poll.
             // Preserve older branches for the bounded interruption scan.
             frame.scan_pending.set(true);
             cx.waker().wake_by_ref();
@@ -1198,6 +1205,15 @@ where
     }
 }
 
+fn hedge_interrupted(
+    cx: &mut Context<'_>,
+    frame: &AsyncFrame<'_, impl Sized, impl Sized, impl Sized, impl Sized, impl Sized>,
+) -> bool {
+    frame.cancellation.is_cancelled()
+        || frame.interrupted.get()
+        || frame.barrier.is_some_and(|barrier| barrier(cx, false))
+}
+
 fn take_ready<T, E, C>(
     cx: &mut Context<'_>,
     frame: &AsyncFrame<'_, impl Sized, C, impl Sized, impl Sized, impl Sized>,
@@ -1208,7 +1224,7 @@ where
     C: for<'a> FnMut(Classified<'a, E>) -> Class,
 {
     let queue = inflight.queue.as_ref().expect("initialized queue").clone();
-    let force = frame.interrupted.get() || frame.cancellation.is_cancelled();
+    let force = hedge_interrupted(cx, frame);
     let count = if force {
         inflight.attempts.len()
     } else {
@@ -1239,13 +1255,12 @@ where
         if index >= inflight.attempts.len() {
             continue;
         }
-        match inflight.attempts[index].poll(force) {
+        let result = inflight.attempts[index].poll(force);
+        let interrupted = !force && hedge_interrupted(cx, frame);
+        match result {
             Poll::Ready(outcome) => {
                 inflight.active -= 1;
-                if !force
-                    && !matches!(outcome, Outcome::Success { .. })
-                    && (frame.interrupted.get() || frame.cancellation.is_cancelled())
-                {
+                if !force && !matches!(outcome, Outcome::Success { .. }) && interrupted {
                     *last = Some(outcome);
                     frame.scan_pending.set(true);
                     cx.waker().wake_by_ref();
@@ -1257,6 +1272,11 @@ where
                     return Some(outcome);
                 }
                 *last = Some(outcome);
+            }
+            Poll::Pending if interrupted => {
+                frame.scan_pending.set(true);
+                cx.waker().wake_by_ref();
+                return None;
             }
             Poll::Pending => {}
         }
@@ -1300,6 +1320,12 @@ where
     let mut inner = pin!(inner);
     let mut polled = false;
     std::future::poll_fn(|cx| {
+        if interrupted.get() {
+            // An ancestor already owns this interruption. Poll only started
+            // work for its success opportunity; never claim our own timer.
+            // The ancestor discards every non-success without classification.
+            return inner.as_mut().poll(cx).map(Ok);
+        }
         // A checkpoint elsewhere in a hedged tree must not prevent this
         // scope's first attempt from getting its ready-success opportunity.
         if polled && barrier(cx, true) {

@@ -3,7 +3,7 @@ import { join } from "node:path";
 import process from "node:process";
 
 const SHA_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)*@[0-9a-f]{40}$/;
-const USE_RE = /^\s*(?:-\s+)?uses:\s*(.+?)\s*$/;
+const FLOW_SCALAR_KEYS = new Set(["os", "tags", "needs", "branches", "paths", "paths-ignore", "branches-ignore"]);
 
 // Only block-style uses is supported. Flow collections and quoted keys fail
 // closed instead of disappearing from the pin count.
@@ -60,17 +60,50 @@ function main(): number {
 
   for (const filePath of files) {
     const lines = readFileSync(filePath, "utf8").split(/\r?\n/);
+    let scalarIndent: number | null = null;
+    let stepsIndent: number | null = null;
     for (let i = 0; i < lines.length; i++) {
       const lineNumber = i + 1;
-      const [code, comment] = splitComment(lines[i]!);
-      if (!/(?:^|[\s{,\[])["']?uses["']?\s*:/.test(code)) continue;
-      const match = USE_RE.exec(code);
-      if (!match) {
-        errors.push(`${filePath}:${lineNumber}: unsupported uses syntax; use a block-style step`);
+      const line = lines[i]!;
+      if (!line.trim() || line.trimStart().startsWith("#")) continue;
+      const indent = line.length - line.trimStart().length;
+      if (scalarIndent !== null && indent > scalarIndent) continue;
+      scalarIndent = null;
+      if (stepsIndent !== null && indent <= stepsIndent) stepsIndent = null;
+      const [code, comment] = splitComment(line);
+      const text = code.trim();
+      const mapping = /^(?:-\s+)?([A-Za-z0-9_.-]+):(?:\s+(.*))?$/.exec(text);
+      const sequence = /^-\s+[^\[{].*$/.test(text);
+      const key = mapping?.[1];
+      const raw = (mapping?.[2] ?? "").trim();
+      // In "- run: |", sibling mapping keys sit two columns beyond the
+      // sequence dash. They are NOT part of the scalar's shell body.
+      const mappingIndent = indent + (/^-\s+/.exec(text)?.[0].length ?? 0);
+      // GitHub expressions are scalar interpolation, not YAML flow mappings.
+      // Only mask them after recognizing a block mapping/sequence.
+      const structure = text.replace(/\$\{\{.*?\}\}/g, "EXPRESSION");
+      const flow = raw.startsWith("[");
+      const safeFlow = flow && key && stepsIndent === null && FLOW_SCALAR_KEYS.has(key) &&
+        /^\[[^\[\]{}:]+\]$/.test(raw) &&
+        raw.slice(1, -1).split(",").every((item) => /^\s*(?:[A-Za-z0-9_.*\/-]+|"[^"{}:\[\]]+"|'[^'{}:\[\]]+')\s*$/.test(item));
+      // Remove quoted scalar contents only for anchor detection (quoted globs
+      // such as "**" are ordinary scalars). Flow delimiters remain forbidden.
+      const unquoted = structure.replace(/"(?:\\.|[^"\\])*"|'(?:''|[^'])*'/g, "SCALAR");
+      const valueStructure = mapping ? unquoted.replace(/^(?:-\s+)?[A-Za-z0-9_.-]+:\s*/, "") :
+        unquoted.replace(/^-\s+/, "");
+      if ((!mapping && !sequence) || /[{}]/.test(structure) ||
+          (/[\[\]]/.test(structure) && !safeFlow) ||
+          /:\s|:$/.test(valueStructure) ||
+          /^[?!](?:\s|[A-Za-z!])/.test(valueStructure) ||
+          /(^|[\s:,])(?:[&*][A-Za-z0-9_-]+|<<:)/.test(unquoted) ||
+          /^(?:-\s+)?["'].*["']\s*:/.test(text)) {
+        errors.push(`${filePath}:${lineNumber}: unsupported YAML structure; use safe block YAML`);
         continue;
       }
-
-      const raw = match[1]!.trim();
+      if (key === "steps") stepsIndent = mappingIndent;
+      if (mapping && /^[|>][-+]?$/.test(raw)) scalarIndent = mappingIndent;
+      if (!mapping && /^-\s+[|>][-+]?$/.test(text)) scalarIndent = indent;
+      if (key !== "uses") continue;
       if (/[{}\[\],]/.test(raw)) {
         errors.push(`${filePath}:${lineNumber}: unsupported flow-style uses`);
         continue;

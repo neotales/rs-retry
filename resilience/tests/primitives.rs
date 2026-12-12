@@ -806,11 +806,17 @@ fn two_bulkhead_releases_reserve_distinct_waiters_despite_spurious_polls() {
     ));
     let (done, received) = mpsc::channel();
     let release_a = done.clone();
+    // Barrier::wait itself has no timeout. The completion watchdog below bounds
+    // the entire rendezvous and release, including a stalled peer.
+    let start = Arc::new(std::sync::Barrier::new(2));
+    let start_a = start.clone();
     let a_thread = std::thread::spawn(move || {
+        start_a.wait();
         drop(first);
         release_a.send(()).unwrap();
     });
     let b_thread = std::thread::spawn(move || {
+        start.wait();
         drop(second);
         done.send(()).unwrap();
     });

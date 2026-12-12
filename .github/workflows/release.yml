@@ -82,14 +82,14 @@ jobs:
           cargo publish -p neotales-retry --dry-run --locked
           cargo publish -p neotales-resilience-http --dry-run --locked
           set +e
-          output=$(cargo publish -p neotales-resilience --dry-run --locked 2>&1)
+          output=$(CARGO_TERM_COLOR=never cargo publish -p neotales-resilience --dry-run --locked 2>&1)
           status=$?
           set -e
           printf '%s\n' "$output"
           if [ "$status" -eq 0 ]; then
             exit 0
           fi
-          if printf '%s\n' "$output" | grep -Fx "error: failed to select a version for the requirement \`neotales-retry = \"=$expected_version\"\`" >/dev/null; then
+          if printf '%s\n' "$output" | grep -Fx "  failed to select a version for the requirement \`neotales-retry = \"=$expected_version\"\`" >/dev/null; then
             echo "expected: resilience dry-run cannot see the unpublished retry version on the index yet"
             exit 0
           fi

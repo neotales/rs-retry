@@ -323,15 +323,6 @@ impl<T, E> Pipeline<T, E> {
         self.execute_sync_with(&Exec::default(), operation, classifier)
     }
 
-    /// Default-options synchronous counterpart of [`Self::execute_async_default`].
-    pub fn execute_sync_default(
-        &self,
-        operation: impl FnMut(&CancelFlag<'_>) -> Result<T, E>,
-        classifier: impl FnMut(Classified<'_, E>) -> Class,
-    ) -> Outcome<T, E> {
-        self.execute_sync(operation, classifier)
-    }
-
     /// Runs with execution options and production sync defaults.
     pub fn execute_sync_with(
         &self,
@@ -353,6 +344,9 @@ impl<T, E> Pipeline<T, E> {
     ///
     /// No timer is fabricated. Use [`Self::execute_async_with`] to opt in to
     /// idempotency, cancellation or a custom clock.
+    /// The returned future is local (`!Send`). As with [`Self::execute_async`],
+    /// already-started ready success wins interruption ties; completion or
+    /// dropping the future drops all in-flight work and hedge losers.
     pub async fn execute_async_default<Fut, SleepFut>(
         &self,
         operation: impl FnMut(&CancelFlag<'_>) -> Fut,
@@ -371,6 +365,9 @@ impl<T, E> Pipeline<T, E> {
     ///
     /// The caller must supply a real async timer; no runtime or no-op timer is
     /// invented. Use [`Self::execute_async`] for custom telemetry and jitter.
+    /// The returned future is local (`!Send`). As with [`Self::execute_async`],
+    /// already-started ready success wins interruption ties; completion or
+    /// dropping the future drops all in-flight work and hedge losers.
     pub async fn execute_async_with<Fut, SleepFut>(
         &self,
         exec: &Exec<'_>,

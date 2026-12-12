@@ -403,7 +403,7 @@ impl<S: RateLimitStore + ?Sized> RateLimitStore for Arc<S> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct InMemoryStoreLimits {
-    /// Maximum live keys (default 10,000).
+    /// Maximum retained entries (default 10,000).
     pub max_entries: usize,
     /// Maximum key UTF-8 byte length (default 256).
     pub max_key_bytes: usize,

@@ -38,6 +38,213 @@ impl Drop for DropCount {
 }
 
 #[test]
+fn cancellation_during_pending_hedge_poll_preserves_silent_success() {
+    ordinary_hedge_interruption(false);
+}
+
+#[test]
+fn timer_during_ordinary_hedge_error_preserves_silent_success() {
+    ordinary_hedge_interruption(true);
+}
+
+fn ordinary_hedge_interruption(timer_interrupt: bool) {
+    let cancel = Cancellation::new();
+    let timer = Gate::default();
+    let released = Cell::new(false);
+    let starts = Cell::new(0);
+    let drops = Rc::new(Cell::new(0));
+    let pipeline = Pipeline::<(), ()>::new(if timer_interrupt {
+        vec![
+            Policy::timeout(Duration::from_secs(1)),
+            Policy::hedge(2, Duration::ZERO).unwrap(),
+        ]
+    } else {
+        vec![Policy::hedge(2, Duration::ZERO).unwrap()]
+    });
+    let exec = Exec::new().idempotent().cancellation(&cancel);
+    let mut run = pin!(pipeline.execute_async(
+        |_| {
+            starts.set(starts.get() + 1);
+            let primary = starts.get() == 1;
+            let guard = DropCount(drops.clone());
+            let released = &released;
+            let cancel = &cancel;
+            let timer = &timer;
+            async move {
+                let _guard = guard;
+                poll_fn(move |cx| {
+                    if !released.get() {
+                        // Only the primary queues a wake. The sibling becomes
+                        // ready silently, so only an all-started scan finds it.
+                        if primary {
+                            cx.waker().wake_by_ref();
+                        }
+                        return Poll::Pending;
+                    }
+                    if !primary {
+                        return Poll::Ready(Ok(()));
+                    }
+                    if timer_interrupt {
+                        timer.open();
+                        Poll::Ready(Err(()))
+                    } else {
+                        cancel.cancel();
+                        Poll::Pending
+                    }
+                })
+                .await
+            }
+        },
+        &exec,
+        |_| Class::Unhandled,
+        |_| {},
+        || 0,
+        |delay| {
+            let wait = timer.wait();
+            async move {
+                if !delay.is_zero() {
+                    wait.await;
+                }
+            }
+        },
+    ));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(run.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(starts.get(), 2);
+    released.set(true);
+    let mut result = None;
+    for _ in 0..4 {
+        if let Poll::Ready(outcome) = run.as_mut().poll(&mut cx) {
+            result = Some(outcome);
+            break;
+        }
+    }
+    let outcome = result.expect("bounded interruption scan must finish");
+    assert!(matches!(outcome, Outcome::Success { .. }));
+    assert_eq!(outcome.attempts(), 2);
+    assert_eq!(drops.get(), 2, "winner and loser cleaned up before return");
+}
+
+#[test]
+fn timer_during_new_hedge_error_preserves_started_silent_success() {
+    let timer = Gate::default();
+    let starts = Cell::new(0);
+    let drops = Rc::new(Cell::new(0));
+    let pipeline = Pipeline::<(), ()>::new([
+        Policy::timeout(Duration::from_secs(1)),
+        Policy::hedge(2, Duration::ZERO).unwrap(),
+    ]);
+    let exec = Exec::new().idempotent();
+    let mut run = pin!(pipeline.execute_async(
+        |_| {
+            starts.set(starts.get() + 1);
+            let primary = starts.get() == 1;
+            let timer = &timer;
+            let guard = DropCount(drops.clone());
+            async move {
+                let _guard = guard;
+                poll_fn(move |_| {
+                    if !primary {
+                        timer.open();
+                        Poll::Ready(Err(()))
+                    } else if timer.0.get() {
+                        Poll::Ready(Ok(()))
+                    } else {
+                        Poll::Pending
+                    }
+                })
+                .await
+            }
+        },
+        &exec,
+        |_| Class::Unhandled,
+        |_| {},
+        || 0,
+        |delay| {
+            let wait = timer.wait();
+            async move {
+                if !delay.is_zero() {
+                    wait.await;
+                }
+            }
+        },
+    ));
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut result = None;
+    for _ in 0..4 {
+        if let Poll::Ready(outcome) = run.as_mut().poll(&mut cx) {
+            result = Some(outcome);
+            break;
+        }
+    }
+    let outcome = result.expect("bounded scan must finish");
+    assert!(matches!(outcome, Outcome::Success { .. }));
+    assert_eq!(outcome.attempts(), 2);
+    assert_eq!(drops.get(), 2);
+}
+
+#[test]
+fn sync_retry_sleep_propagates_inherited_deadline_owner() {
+    use neotales_resilience::{Delay, RetryPolicy};
+    let clock = Arc::new(ManualClock::new());
+    let fallbacks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = fallbacks.clone();
+    let pipeline = Pipeline::<(), ()>::new([
+        Policy::timeout(Duration::from_secs(1)),
+        Policy::fallback(move || {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }),
+        Policy::timeout(Duration::from_secs(10)),
+        Policy::retry(RetryPolicy::new(2, Delay::fixed(Duration::from_millis(1))).unwrap()),
+    ]);
+    let exec = Exec::new().idempotent().clock(ManualClock::handle(&clock));
+    let outcome = pipeline.execute(
+        |_| Err(()),
+        &exec,
+        |_| Class::Handled,
+        |_| {},
+        || 0,
+        |_| clock.advance(Duration::from_secs(2)),
+    );
+    assert!(matches!(outcome, Outcome::TimedOut { .. }));
+    assert_eq!(fallbacks.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+#[test]
+fn competing_nested_async_timers_classify_at_most_once() {
+    let timer = Gate::default();
+    let pipeline = Pipeline::<(), ()>::new([
+        Policy::timeout(Duration::from_secs(1)),
+        Policy::timeout(Duration::from_secs(10)),
+    ]);
+    let calls = Cell::new(0);
+    let exec = Exec::new();
+    let mut run = pin!(pipeline.execute_async(
+        |_| pending::<Result<(), ()>>(),
+        &exec,
+        |_| {
+            calls.set(calls.get() + 1);
+            Class::Handled
+        },
+        |_| {},
+        || 0,
+        |_| timer.wait(),
+    ));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(run.as_mut().poll(&mut cx).is_pending());
+    timer.open();
+    assert!(matches!(
+        run.as_mut().poll(&mut cx),
+        Poll::Ready(Outcome::TimedOut { .. })
+    ));
+    assert!(
+        calls.get() <= 1,
+        "ancestor interruption owns classification"
+    );
+}
+
+#[test]
 fn inherited_timer_blocks_new_hedge_and_bulkhead_wake_ties() {
     for queued in [false, true] {
         let bulkhead = Bulkhead::new(1, 1);
