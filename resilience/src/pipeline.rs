@@ -20,6 +20,7 @@ use crate::{
 /// and hedging reject a call that is not marked idempotent, without starting the
 /// operation.
 #[derive(Clone)]
+#[must_use]
 pub struct Exec<'a> {
     idempotent: bool,
     cancellation: Option<&'a Cancellation>,
@@ -28,7 +29,6 @@ pub struct Exec<'a> {
 
 impl Exec<'static> {
     /// A non-idempotent call on the system clock, with no caller cancellation.
-    #[must_use]
     pub fn new() -> Self {
         Self {
             idempotent: false,
@@ -52,7 +52,6 @@ impl Exec<'_> {
     }
 
     /// Opts in to retry and hedging. Without this, those policies reject the call.
-    #[must_use]
     pub fn idempotent(mut self) -> Self {
         self.idempotent = true;
         self
@@ -60,7 +59,6 @@ impl Exec<'_> {
 
     /// Replaces the clock. Breakers and rate limiters built with their own clock
     /// keep that clock; this one is what sync timeouts read.
-    #[must_use]
     pub fn clock(mut self, clock: Arc<dyn Clock>) -> Self {
         self.clock = clock;
         self
@@ -70,7 +68,6 @@ impl Exec<'_> {
     ///
     /// A flag that is already set produces [`Outcome::Cancelled`] and does not
     /// start the operation. Cancellation is not a handled failure.
-    #[must_use]
     pub fn cancellation(self, cancellation: &Cancellation) -> Exec<'_> {
         Exec {
             idempotent: self.idempotent,
@@ -112,7 +109,8 @@ static NEVER: Cancellation = Cancellation::new();
 ///
 /// Build values with the constructors. The list order is the execution order:
 /// the first policy is the outermost.
-#[derive(Clone)]
+#[non_exhaustive]
+#[must_use]
 pub enum Policy<T, E> {
     /// Retry handled failures using a [`RetryPolicy`].
     Retry(RetryPolicy),
@@ -139,12 +137,29 @@ pub struct Hedge {
     pub(crate) delay: Duration,
 }
 
-type Factory<T, E> = std::sync::Arc<std::sync::Mutex<Box<dyn FnMut() -> Result<T, E> + Send>>>;
+type Factory<T, E> = Arc<dyn Fn() -> Result<T, E> + Send + Sync>;
 
 /// Runs its factory once for a handled outcome. The factory receives no error;
 /// its `Err` is not fed through this fallback again.
+///
+/// Factories are shared, non-blocking `Fn` callbacks. Executions may call the
+/// same factory concurrently or reentrantly; the driver holds no factory lock.
 pub struct Fallback<T, E> {
     pub(crate) factory: Factory<T, E>,
+}
+
+impl<T, E> Clone for Policy<T, E> {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Retry(value) => Self::Retry(*value),
+            Self::Timeout(value) => Self::Timeout(*value),
+            Self::Breaker(value) => Self::Breaker(value.clone()),
+            Self::Bulkhead(value) => Self::Bulkhead(value.clone()),
+            Self::RateLimit(value) => Self::RateLimit(value.clone()),
+            Self::Hedge(value) => Self::Hedge(*value),
+            Self::Fallback(value) => Self::Fallback(value.clone()),
+        }
+    }
 }
 
 impl<T, E> Clone for Fallback<T, E> {
@@ -181,7 +196,6 @@ impl<T, E> Policy<T, E> {
     /// The call must be marked idempotent. Otherwise the policy rejects it and
     /// does not start the operation. Delays go through the sleeper passed to
     /// [`Pipeline::execute`] or [`Pipeline::execute_async`].
-    #[must_use]
     pub fn retry(policy: RetryPolicy) -> Self {
         Self::Retry(policy)
     }
@@ -196,25 +210,24 @@ impl<T, E> Policy<T, E> {
     /// [`CancelFlag`]. A blocking closure that ignores the flag runs to completion.
     /// An enclosing timeout prevents retry attempts after its deadline, but does
     /// not interrupt a caller-supplied retry sleeper.
-    #[must_use]
+    ///
+    /// If the clock cannot represent `now + limit`, the deadline is immediately
+    /// expired (fail closed), on both drivers. It is never silently disabled.
     pub fn timeout(limit: Duration) -> Self {
         Self::Timeout(limit)
     }
 
     /// Admits calls through `breaker`.
-    #[must_use]
     pub fn breaker(breaker: CircuitBreaker) -> Self {
         Self::Breaker(breaker)
     }
 
     /// Admits calls through `bulkhead`.
-    #[must_use]
     pub fn bulkhead(bulkhead: Bulkhead) -> Self {
         Self::Bulkhead(bulkhead)
     }
 
     /// Admits calls through `limiter`.
-    #[must_use]
     pub fn rate_limit(limiter: RateLimiter) -> Self {
         Self::RateLimit(limiter)
     }
@@ -225,13 +238,20 @@ impl<T, E> Policy<T, E> {
     /// execution rejects a call that was not marked idempotent, with zero attempts.
     /// The crate does not spawn threads. Losers are dropped when the first success
     /// wins.
+    /// Launch work is bounded across the whole pipeline to 32 hedge branches per
+    /// executor poll, including nested hedge policies. Each scope permits at most
+    /// 1024 branches.
     ///
     /// # Errors
     ///
-    /// Returns [`InvalidPolicy::ZeroHedges`] when `max_hedges` is zero.
+    /// Returns [`InvalidPolicy::ZeroHedges`] when `max_hedges` is zero, or
+    /// [`InvalidPolicy::TooManyHedges`] above the resource bound of 1024.
     pub fn hedge(max_hedges: u32, delay: Duration) -> Result<Self, InvalidPolicy> {
         if max_hedges == 0 {
             return Err(InvalidPolicy::ZeroHedges);
+        }
+        if max_hedges > 1024 {
+            return Err(InvalidPolicy::TooManyHedges);
         }
         Ok(Self::Hedge(Hedge {
             max: max_hedges,
@@ -242,12 +262,11 @@ impl<T, E> Policy<T, E> {
     /// On a handled failure, calls `factory` once.
     ///
     /// A successful factory result becomes success. A factory error stays a
-    /// failure and is not passed through this fallback again. An observer panic
-    /// does not replace that result.
-    #[must_use]
-    pub fn fallback(factory: impl FnMut() -> Result<T, E> + Send + 'static) -> Self {
+    /// failure and is not passed through this fallback again. Unwinding observer
+    /// panics are isolated as documented on [`Event`].
+    pub fn fallback(factory: impl Fn() -> Result<T, E> + Send + Sync + 'static) -> Self {
         Self::Fallback(Fallback {
-            factory: std::sync::Arc::new(std::sync::Mutex::new(Box::new(factory))),
+            factory: Arc::new(factory),
         })
     }
 }
@@ -262,14 +281,98 @@ impl<T, E> Policy<T, E> {
 ///
 /// `[retry, timeout]` is `retry(timeout(operation))`: each attempt gets its own
 /// deadline. A timed-out attempt can be retried until the attempt cap is spent.
-#[derive(Clone, Debug)]
+///
+/// Execution rejects more than 64 policies with [`crate::Reason::PolicyDepthExceeded`]
+/// before any admission or operation start, keeping recursive poll stacks bounded.
+#[must_use]
 pub struct Pipeline<T, E> {
     policies: Vec<Policy<T, E>>,
 }
 
+impl<T, E> Clone for Pipeline<T, E> {
+    fn clone(&self) -> Self {
+        Self {
+            policies: self.policies.clone(),
+        }
+    }
+}
+
+impl<T, E> fmt::Debug for Pipeline<T, E> {
+    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+        output
+            .debug_struct("Pipeline")
+            .field("policies", &self.policies)
+            .finish()
+    }
+}
+
 impl<T, E> Pipeline<T, E> {
+    /// Runs with the system clock, no cancellation, no observer, randomized
+    /// jitter and real thread sleeps. Retry/hedge still require explicit
+    /// idempotency through [`Self::execute_sync_with`].
+    pub fn execute_sync(
+        &self,
+        operation: impl FnMut(&CancelFlag<'_>) -> Result<T, E>,
+        classifier: impl FnMut(Classified<'_, E>) -> Class,
+    ) -> Outcome<T, E> {
+        self.execute_sync_with(&Exec::default(), operation, classifier)
+    }
+
+    /// Runs with execution options and production sync defaults.
+    pub fn execute_sync_with(
+        &self,
+        exec: &Exec<'_>,
+        operation: impl FnMut(&CancelFlag<'_>) -> Result<T, E>,
+        classifier: impl FnMut(Classified<'_, E>) -> Class,
+    ) -> Outcome<T, E> {
+        self.execute(
+            operation,
+            exec,
+            classifier,
+            |_| {},
+            random_source(),
+            std::thread::sleep,
+        )
+    }
+
+    /// Runs async work with default execution options and the caller's timer.
+    ///
+    /// No timer is fabricated. Use [`Self::execute_async_with`] to opt in to
+    /// idempotency, cancellation or a custom clock.
+    pub async fn execute_async_default<Fut, SleepFut>(
+        &self,
+        operation: impl FnMut(&CancelFlag<'_>) -> Fut,
+        classifier: impl FnMut(Classified<'_, E>) -> Class,
+        sleep: impl FnMut(Duration) -> SleepFut,
+    ) -> Outcome<T, E>
+    where
+        Fut: Future<Output = Result<T, E>>,
+        SleepFut: Future<Output = ()>,
+    {
+        self.execute_async_with(&Exec::default(), operation, classifier, sleep)
+            .await
+    }
+
+    /// Runs with execution options, no observer and randomized jitter.
+    ///
+    /// The caller must supply a real async timer; no runtime or no-op timer is
+    /// invented. Use [`Self::execute_async`] for custom telemetry and jitter.
+    pub async fn execute_async_with<Fut, SleepFut>(
+        &self,
+        exec: &Exec<'_>,
+        operation: impl FnMut(&CancelFlag<'_>) -> Fut,
+        classifier: impl FnMut(Classified<'_, E>) -> Class,
+        sleep: impl FnMut(Duration) -> SleepFut,
+    ) -> Outcome<T, E>
+    where
+        Fut: Future<Output = Result<T, E>>,
+        SleepFut: Future<Output = ()>,
+    {
+        self.execute_async(operation, exec, classifier, |_| {}, random_source(), sleep)
+            .await
+    }
+
     /// Builds a pipeline. An empty list runs the operation once.
-    #[must_use]
     pub fn new(policies: impl IntoIterator<Item = Policy<T, E>>) -> Self {
         Self {
             policies: policies.into_iter().collect(),
@@ -292,7 +395,8 @@ impl<T, E> Pipeline<T, E> {
     /// tests use.
     ///
     /// `random` is consulted only by a jittered retry. `observer` is called with
-    /// [`Event`] values and cannot change the outcome, including by panicking.
+    /// [`Event`] values. Unwinding observer panics are isolated, except for
+    /// panicking panic-payload destructors; `panic = "abort"` cannot be caught.
     pub fn execute(
         &self,
         operation: impl FnMut(&CancelFlag<'_>) -> Result<T, E>,
@@ -346,6 +450,16 @@ impl<T, E> Pipeline<T, E> {
             sleep,
         )
         .await
+    }
+}
+
+fn random_source() -> impl FnMut() -> u64 {
+    use std::hash::BuildHasher;
+    let seed = std::collections::hash_map::RandomState::new();
+    let mut counter = 0_u64;
+    move || {
+        counter = counter.wrapping_add(1);
+        seed.hash_one(counter)
     }
 }
 

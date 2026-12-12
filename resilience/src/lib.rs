@@ -1,5 +1,14 @@
 //! A policy pipeline for timeouts, retries, circuit breakers, and load shedding.
-#![doc = include_str!("../README.md")]
+// Keep API examples here independent of release/marketing README revisions.
+// Public extensible variants must be matched with `..`.
+//!
+//! ```
+//! use neotales_resilience::{Class, Outcome, Pipeline};
+//! let pipeline = Pipeline::<u32, ()>::new([]);
+//! let outcome = pipeline.execute_sync(|_| Ok(42), |_| Class::Unhandled);
+//! assert!(matches!(outcome, Outcome::Success { value: 42, .. }));
+//! assert_eq!(outcome.attempts(), 1);
+//! ```
 
 mod breaker;
 mod bulkhead;

@@ -12,8 +12,11 @@ use crate::{Cancellation, RetryPolicy};
 
 /// Result of the retry-only execution, with the number of attempts started.
 #[derive(Debug, PartialEq, Eq)]
+#[non_exhaustive]
+#[must_use]
 pub enum RetryOutcome<T, E> {
     /// An attempt succeeded.
+    #[non_exhaustive]
     Success {
         /// The returned value.
         value: T,
@@ -21,6 +24,7 @@ pub enum RetryOutcome<T, E> {
         attempts: u32,
     },
     /// An error was refused or retries were exhausted.
+    #[non_exhaustive]
     Failure {
         /// The last error.
         error: E,
@@ -28,15 +32,30 @@ pub enum RetryOutcome<T, E> {
         attempts: u32,
     },
     /// Caller cancellation stopped the execution.
+    #[non_exhaustive]
     Cancelled {
         /// Number of attempts started.
         attempts: u32,
     },
     /// The caller's total-budget timer completed.
+    #[non_exhaustive]
     TimedOut {
         /// Number of attempts started.
         attempts: u32,
     },
+}
+
+impl<T, E> RetryOutcome<T, E> {
+    /// Returns the total number of operation starts.
+    #[must_use]
+    pub const fn attempts(&self) -> u32 {
+        match self {
+            Self::Success { attempts, .. }
+            | Self::Failure { attempts, .. }
+            | Self::Cancelled { attempts }
+            | Self::TimedOut { attempts } => *attempts,
+        }
+    }
 }
 
 // Poll only an already-started attempt: a failed attempt reaches the yielding
@@ -666,9 +685,9 @@ mod tests {
 ///     |()| false, || 0, |_| ready(()),
 /// ));
 /// let mut cx = Context::from_waker(Waker::noop());
-/// assert_eq!(future.as_mut().poll(&mut cx), Poll::Ready(RetryOutcome::Success {
-///     value: 42, attempts: 1
-/// }));
+/// assert!(matches!(future.as_mut().poll(&mut cx), Poll::Ready(RetryOutcome::Success {
+///     value: 42, attempts: 1, ..
+/// })));
 /// ```
 #[allow(clippy::too_many_lines)] // Keep the race's ordering visible in one place.
 pub async fn execute_idempotent_retry<

@@ -247,7 +247,13 @@ fn timeout_drops_the_operation() {
         || 0,
         |_delay| std::future::ready(()),
     ));
-    assert_eq!(outcome, Outcome::TimedOut { attempt: 1 });
+    assert_eq!(
+        outcome,
+        Outcome::TimedOut {
+            attempt: 1,
+            class: Class::Handled
+        }
+    );
     assert_eq!(started.load(Ordering::Relaxed), 1);
 }
 
@@ -273,6 +279,7 @@ fn breaker_open_does_not_call() {
         rejected,
         Outcome::Rejected {
             reason: Reason::BreakerOpen,
+            class: Class::Unhandled,
             attempt: 0
         }
     );
@@ -329,6 +336,7 @@ fn bulkhead_full_rejects() {
         outcome,
         Outcome::Rejected {
             reason: Reason::BulkheadFull,
+            class: Class::Unhandled,
             attempt: 0
         }
     );
@@ -354,6 +362,7 @@ fn rate_limit_full_rejects() {
         outcome,
         Outcome::Rejected {
             reason: Reason::RateLimited,
+            class: Class::Unhandled,
             attempt: 0
         }
     );
@@ -429,6 +438,7 @@ fn hedge_unsafe_rejects() {
         outcome,
         Outcome::Rejected {
             reason: Reason::NotIdempotent,
+            class: Class::Unhandled,
             attempt: 0
         }
     );
@@ -454,7 +464,13 @@ fn timeout_around_retry_is_one_deadline() {
         || 0,
         |delay| gate(delay == Duration::from_millis(50)),
     ));
-    assert_eq!(outcome, Outcome::TimedOut { attempt: 1 });
+    assert_eq!(
+        outcome,
+        Outcome::TimedOut {
+            attempt: 1,
+            class: Class::Handled
+        }
+    );
     assert_eq!(started.load(Ordering::Relaxed), 1);
 }
 
@@ -510,7 +526,13 @@ fn sync_timeout_flag_is_cooperative() {
         || 0,
         |_| {},
     );
-    assert_eq!(outcome, Outcome::TimedOut { attempt: 1 });
+    assert_eq!(
+        outcome,
+        Outcome::TimedOut {
+            attempt: 1,
+            class: Class::Handled
+        }
+    );
 }
 
 #[test]
@@ -646,6 +668,7 @@ fn a_failed_probe_opens_again() {
         rejected,
         Outcome::Rejected {
             reason: Reason::BreakerOpen,
+            class: Class::Unhandled,
             ..
         }
     ));
@@ -720,7 +743,8 @@ fn one_half_open_probe_rejects_a_second_call() {
         rejected,
         Outcome::Rejected {
             reason: Reason::BreakerOpen,
-            attempt: 0
+            attempt: 0,
+            class: Class::Unhandled
         }
     );
 }
@@ -758,7 +782,13 @@ fn sync_timeout_around_retry_is_one_deadline() {
         || 0,
         |delay| clock.advance(delay),
     );
-    assert_eq!(outcome, Outcome::TimedOut { attempt: 1 });
+    assert_eq!(
+        outcome,
+        Outcome::TimedOut {
+            attempt: 1,
+            class: Class::Handled
+        }
+    );
     assert_eq!(started.load(Ordering::Relaxed), 1);
 }
 
@@ -789,6 +819,7 @@ fn retry_reports_attempts_before_rejection_sync_and_async() {
             outcome,
             Outcome::Rejected {
                 reason: Reason::RateLimited,
+                class: Class::Unhandled,
                 attempt: 1
             }
         );

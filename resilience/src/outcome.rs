@@ -16,7 +16,8 @@ pub enum Class {
 ///
 /// Success is not classified. Caller cancellation is not presented here, so a
 /// classifier cannot turn it into a handled failure.
-#[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
+#[must_use]
 pub enum Classified<'a, E> {
     /// The operation returned this error.
     Failure(&'a E),
@@ -26,11 +27,30 @@ pub enum Classified<'a, E> {
     Rejected(Reason),
 }
 
+impl<E> Copy for Classified<'_, E> {}
+
+impl<E> Clone for Classified<'_, E> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<E> std::fmt::Debug for Classified<'_, E> {
+    fn fmt(&self, output: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Failure(_) => output.write_str("Failure(..)"),
+            Self::TimedOut => output.write_str("TimedOut"),
+            Self::Rejected(reason) => output.debug_tuple("Rejected").field(reason).finish(),
+        }
+    }
+}
+
 /// Why an event or a rejection happened.
 ///
-/// A reason is a closed label. It never carries a payload, a credential, or an
+/// A reason is an extensible label. It never carries a payload, a credential, or an
 /// error's display text.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum Reason {
     /// The operation finished and was accepted.
     Completed,
@@ -56,6 +76,8 @@ pub enum Reason {
     NotIdempotent,
     /// Hedging was reached from the synchronous API, which cannot race futures.
     AsyncOnly,
+    /// Policy nesting exceeded the execution stack bound.
+    PolicyDepthExceeded,
     /// Another attempt was scheduled.
     Retry,
     /// An additional hedge was started.
@@ -66,7 +88,10 @@ pub enum Reason {
 
 /// The terminal of an [`Event`], without a value or an error.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum OutcomeKind {
+    /// A non-terminal policy transition or additional attempt launch.
+    Transition,
     /// Accepted value.
     Success,
     /// Handled or unhandled failure.
@@ -82,10 +107,12 @@ pub enum OutcomeKind {
 /// A telemetry observation.
 ///
 /// Observers receive this by shared reference and cannot replace the policy
-/// result. A panic inside an observer is caught and does not change the outcome.
+/// result. Unwinding observer panics are caught; `panic = "abort"` and panicking
+/// panic-payload destructors cannot be isolated.
 /// The event names the outcome, the attempt, and the reason. It does not contain
 /// a payload, a credential, or an error's display text.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub struct Event {
     /// Which terminal this observation names.
     pub outcome: OutcomeKind,
@@ -100,8 +127,10 @@ pub struct Event {
 /// Exactly one of success, failure, cancelled, timed out, or rejected.
 #[derive(Debug, Eq, PartialEq)]
 #[must_use = "an outcome is the execution result"]
+#[non_exhaustive]
 pub enum Outcome<T, E> {
     /// The operation completed with an accepted value.
+    #[non_exhaustive]
     Success {
         /// The accepted value.
         value: T,
@@ -109,6 +138,7 @@ pub enum Outcome<T, E> {
         attempt: u32,
     },
     /// The operation failed. `class` says whether policies may act on it.
+    #[non_exhaustive]
     Failure {
         /// The error the operation returned.
         error: E,
@@ -118,17 +148,24 @@ pub enum Outcome<T, E> {
         attempt: u32,
     },
     /// The caller cancelled. This is not a handled failure.
+    #[non_exhaustive]
     Cancelled {
         /// How many times the operation was started before cancellation stopped it.
         attempt: u32,
     },
     /// A timeout deadline expired. Outer policies may handle this.
+    #[non_exhaustive]
     TimedOut {
+        /// The classifier's single decision for this timeout.
+        class: Class,
         /// How many times the operation was started.
         attempt: u32,
     },
     /// A policy refused to start the operation.
+    #[non_exhaustive]
     Rejected {
+        /// The classifier's single decision for this rejection.
+        class: Class,
         /// Why the policy refused.
         reason: Reason,
         /// How many times the operation was started before this rejection.
@@ -144,9 +181,26 @@ impl<T, E> Outcome<T, E> {
             Self::Success { attempt, .. }
             | Self::Failure { attempt, .. }
             | Self::Cancelled { attempt }
-            | Self::TimedOut { attempt }
+            | Self::TimedOut { attempt, .. }
             | Self::Rejected { attempt, .. } => *attempt,
         }
+    }
+
+    /// Returns the total number of operation starts, including losing hedges.
+    #[must_use]
+    pub const fn attempts(&self) -> u32 {
+        self.attempt()
+    }
+
+    pub(crate) fn with_attempts(mut self, total: u32) -> Self {
+        match &mut self {
+            Self::Success { attempt, .. }
+            | Self::Failure { attempt, .. }
+            | Self::Cancelled { attempt }
+            | Self::TimedOut { attempt, .. }
+            | Self::Rejected { attempt, .. } => *attempt = total,
+        }
+        self
     }
 
     /// Returns the terminal without the value or the error.
