@@ -50,15 +50,24 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Clippy
-        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 
       - name: Test
-        run: cargo test --workspace --all-targets --all-features
+        run: cargo test --workspace --all-targets --all-features --locked
 
       # The README files are shipped inside the packages and compiled as
       # doctests, so a broken sample is a broken release, not a broken example.
       - name: Doc tests
-        run: cargo test --workspace --doc --all-features
+        run: cargo test --workspace --doc --all-features --locked
+
+      - name: Test without default features
+        run: cargo test --workspace --all-targets --no-default-features --locked
+
+      - name: Doc tests without default features
+        run: cargo test --workspace --doc --no-default-features --locked
+
+      - name: Documentation
+        run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps --locked
 
       # retry and resilience-http can be packaged against the registry.
       # resilience names neotales-retry by the version in this commit, which is
@@ -89,61 +98,25 @@ jobs:
 
   version:
     name: tag matches the crate versions
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    outputs:
+      version: ${{ steps.check.outputs.version }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - uses: ./.github/actions/setup-vjs
+
       - name: Compare the tag with all three manifests
+        id: check
         env:
           TAG: ${{ github.ref_name }}
-        run: |
-          set -euo pipefail
-          python3 - <<'PY'
-          import os
-          import sys
-          import tomllib
-
-          manifests = {
-              "neotales-retry": "retry/Cargo.toml",
-              "neotales-resilience": "resilience/Cargo.toml",
-              "neotales-resilience-http": "resilience-http/Cargo.toml",
-          }
-
-          versions = {}
-          for name, path in manifests.items():
-              with open(path, "rb") as handle:
-                  package = tomllib.load(handle).get("package")
-              if not isinstance(package, dict):
-                  sys.exit(f"{path} has no [package] table")
-              version = package.get("version")
-              if not isinstance(version, str):
-                  sys.exit(
-                      f"{path} [package] version is not a literal string. "
-                      "Each crate must carry the published version."
-                  )
-              versions[name] = version
-
-          tag = os.environ["TAG"]
-          print(f"tag: {tag}")
-          for name, version in versions.items():
-              print(f"{name}: {version}")
-
-          distinct = set(versions.values())
-          if len(distinct) != 1:
-              print(f"::error::the crates carry different versions: {versions}")
-              sys.exit(1)
-
-          expected = f"v{distinct.pop()}"
-          if tag != expected:
-              print(f"::error::tag {tag} does not match {expected}")
-              sys.exit(1)
-          PY
+        run: vjs .github/scripts/check-tag-version.vts
 
   publish:
     name: publish to crates.io
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: [check, version]
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -161,7 +134,7 @@ jobs:
 
       - uses: ./.github/actions/setup-rust
         with:
-          cache-key: release-publish
+          cache: "false"
 
       # Fails when a crate does not exist on crates.io yet, or when the trusted
       # publisher does not match this repository, this workflow file and an
@@ -181,20 +154,9 @@ jobs:
       - name: Publish all three crates
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+          VERSION: ${{ needs.version.outputs.version }}
         run: |
           set -euo pipefail
-
-          version_of() {
-            python3 - "$1" <<'PY'
-          import sys
-          import tomllib
-          with open(sys.argv[1], "rb") as handle:
-              version = tomllib.load(handle)["package"]["version"]
-          if not isinstance(version, str):
-              raise SystemExit(f"{sys.argv[1]} version is not a string")
-          print(version)
-          PY
-          }
 
           registry_has() {
             local crate="$1" version="$2" code
@@ -205,9 +167,8 @@ jobs:
           }
 
           publish_crate() {
-            local package="$1" manifest="$2"
-            local version attempt output status
-            version=$(version_of "$manifest")
+            local package="$1" version="$VERSION"
+            local attempt output status
             if registry_has "$package" "$version"; then
               echo "$package $version is already on crates.io; not publishing again"
               return 0
@@ -239,6 +200,6 @@ jobs:
             return 1
           }
 
-          publish_crate neotales-retry retry/Cargo.toml
-          publish_crate neotales-resilience resilience/Cargo.toml
-          publish_crate neotales-resilience-http resilience-http/Cargo.toml
+          publish_crate neotales-retry
+          publish_crate neotales-resilience
+          publish_crate neotales-resilience-http

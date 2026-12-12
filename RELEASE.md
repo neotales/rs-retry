@@ -26,7 +26,9 @@ The tag is `v` plus the version in every crate manifest. Tag `v0.3.1` publishes
 only if `retry/Cargo.toml`, `resilience/Cargo.toml`, and
 `resilience-http/Cargo.toml` all say `version = "0.3.1"`. The `version` job
 fails the run when the manifests disagree or the tag differs from them, so a
-tag can never publish a version that is not in the tree.
+tag can never publish a version that is not in the tree. The pinned VaelJS
+check also validates the exact sibling dependency and passes the validated
+version to the uncached publish job.
 
 All three crates share one version and one tag. Bump `version` in all three
 manifests, and the exact `neotales-retry` version in `resilience/Cargo.toml`,
@@ -114,7 +116,8 @@ crate.
    the tag.
 
 A manual run, `workflow_dispatch`, runs the checks and the dry runs only. It
-never publishes, whatever branch it is started from.
+never publishes, even when started from a tag. Both `version` and `publish`
+require `github.event_name == 'push'` and a `refs/tags/v` ref.
 
 After the manual first upload is done, switch each crate to Trusted Publishing
 Only mode on crates.io. That rejects token publishes everywhere, so a token

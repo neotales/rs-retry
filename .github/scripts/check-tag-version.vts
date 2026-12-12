@@ -1,0 +1,51 @@
+import { appendFileSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import process from "node:process";
+import { parseToml, type TomlTable } from "./toml.vts";
+
+function asTable(value: unknown): TomlTable {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+    ? value as TomlTable
+    : {};
+}
+
+function main(): number {
+  const root = process.argv[2] ?? process.env.MANIFEST_ROOT ?? ".";
+  const tag = process.env.TAG;
+  if (!tag) throw new Error("TAG environment variable is required");
+  const manifests = ["retry", "resilience", "resilience-http"].map((crate) => {
+    const file = join(root, crate, "Cargo.toml");
+    const manifest = parseToml(readFileSync(file, "utf8"));
+    const version = asTable(manifest.package).version;
+    if (typeof version !== "string" || version.length === 0) {
+      throw new Error(`${file} [package].version must be a non-empty literal string`);
+    }
+    console.log(`${crate}: ${version}`);
+    return { manifest, version };
+  });
+  const version = manifests[0]!.version;
+  if (manifests.some((entry) => entry.version !== version)) {
+    throw new Error("the crates carry different versions");
+  }
+  const sibling = asTable(asTable(manifests[1]!.manifest.dependencies)["neotales-retry"]);
+  if (sibling.version !== `=${version}` || sibling.path !== "../retry") {
+    throw new Error("resilience must pin neotales-retry by exact version and path ../retry");
+  }
+  const http = asTable(manifests[2]!.manifest.dependencies);
+  if ("neotales-retry" in http || "neotales-resilience" in http) {
+    throw new Error("resilience-http must not depend on sibling crates");
+  }
+  if (tag !== `v${version}`) throw new Error(`tag ${tag} does not match v${version}`);
+  if (process.env.GITHUB_OUTPUT) {
+    appendFileSync(process.env.GITHUB_OUTPUT, `version=${version}\n`);
+  }
+  console.log(`tag: ${tag}`);
+  return 0;
+}
+
+try {
+  process.exitCode = main();
+} catch (error) {
+  console.error(`::error::${error instanceof Error ? error.message : String(error)}`);
+  process.exitCode = 1;
+}

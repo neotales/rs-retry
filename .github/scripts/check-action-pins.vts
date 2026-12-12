@@ -1,0 +1,103 @@
+import { readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import process from "node:process";
+
+const SHA_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)*@[0-9a-f]{40}$/;
+const USE_RE = /^\s*(?:-\s+)?uses:\s*(.+?)\s*$/;
+
+function collectYamlFiles(rootDir: string): string[] {
+  const files: string[] = [];
+
+  function walk(dir: string): void {
+    const entries = readdirSync(dir, { withFileTypes: true }).sort((a, b) =>
+      a.name < b.name ? -1 : a.name > b.name ? 1 : 0,
+    );
+    for (const entry of entries) {
+      const fullPath = join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(fullPath);
+      } else if (
+        entry.isFile() &&
+        (entry.name.endsWith(".yml") || entry.name.endsWith(".yaml"))
+      ) {
+        files.push(fullPath);
+      }
+    }
+  }
+
+  walk(rootDir);
+  return files.sort();
+}
+
+function main(): number {
+  const files = collectYamlFiles(process.argv[2] ?? process.env.ACTION_PINS_ROOT ?? ".github");
+  if (files.length === 0) {
+    console.error("::error::no workflow or action files found under .github");
+    return 1;
+  }
+
+  const errors: string[] = [];
+  let pins = 0;
+
+  for (const filePath of files) {
+    const lines = readFileSync(filePath, "utf8").split(/\r?\n/);
+    for (let i = 0; i < lines.length; i++) {
+      const lineNumber = i + 1;
+      const match = USE_RE.exec(lines[i]!);
+      if (!match) {
+        continue;
+      }
+
+      const raw = match[1]!;
+      const hashIdx = raw.indexOf("#");
+      const valueRaw = hashIdx === -1 ? raw : raw.slice(0, hashIdx);
+      const commentRaw = hashIdx === -1 ? "" : raw.slice(hashIdx + 1);
+      const value = valueRaw.trim().replace(/^['"]+|['"]+$/g, "");
+      const comment = commentRaw.trim();
+
+      if (value.startsWith("./")) {
+        continue;
+      }
+      if (value.startsWith("docker://")) {
+        if (!value.includes("@sha256:")) {
+          errors.push(
+            `${filePath}:${lineNumber}: ${value} is an image reference without an @sha256 digest`,
+          );
+        }
+        continue;
+      }
+      if (value.startsWith(".")) {
+        errors.push(
+          `${filePath}:${lineNumber}: ${value} is a local path but does not start with ./`,
+        );
+        continue;
+      }
+
+      pins += 1;
+      if (!SHA_RE.test(value)) {
+        errors.push(
+          `${filePath}:${lineNumber}: ${value} is not pinned to a 40-character commit SHA`,
+        );
+        continue;
+      }
+      if (!comment) {
+        errors.push(`${filePath}:${lineNumber}: ${value} has no trailing version comment`);
+      }
+    }
+  }
+
+  for (const error of errors) {
+    console.log(`::error::${error}`);
+  }
+  console.log(
+    `checked ${files.length} files, ${pins} third-party pins, ${errors.length} problems`,
+  );
+  return errors.length > 0 ? 1 : 0;
+}
+
+try {
+  process.exitCode = main();
+} catch (error) {
+  console.error(`::error::${error instanceof Error ? error.message : String(error)}`);
+  process.exitCode = 1;
+}

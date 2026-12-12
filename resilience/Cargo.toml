@@ -1,6 +1,6 @@
 [package]
 name = "neotales-resilience"
-description = "A policy pipeline for timeouts, retries, circuit breakers, and load shedding, with no runtime"
+description = "A runtime-free policy pipeline for timeouts, retries, circuit breakers, bulkheads, and GCRA rate limiting"
 version = "0.0.0-alpha.2"
 edition = "2024"
 rust-version = "1.100"
