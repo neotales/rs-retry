@@ -59,7 +59,7 @@ permit across retries. Retry only repeatable work, never an unknown commit outco
 [`execute_async`](https://docs.rs/neotales-resilience/latest/neotales_resilience/struct.Pipeline.html#method.execute_async)
 supports the full pipeline with local, non-`Send` futures.
 
-**Bound per-key admission with GCRA.** `in_memory` limits storage to 10,000 live keys, 256 bytes per key, and 64 bytes per value.
+**Bound per-key admission with GCRA.** `in_memory` limits storage to 10,000 retained entries, 256 bytes per key, and 64 bytes per value.
 Store errors return `Err`, separately from quota denial. This test polls an uncontended local check to completion.
 
 ```rust

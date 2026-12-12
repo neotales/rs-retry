@@ -38,6 +38,170 @@ impl Drop for DropCount {
 }
 
 #[test]
+fn timer_after_empty_ordinary_drain_preserves_silent_success() {
+    let armed = Cell::new(false);
+    let samples = Cell::new(0);
+    let starts = Cell::new(0);
+    let drops = Rc::new(Cell::new(0));
+    let pipeline = Pipeline::<(), ()>::new([
+        Policy::timeout(Duration::from_secs(1)),
+        Policy::hedge(2, Duration::ZERO).unwrap(),
+    ]);
+    let exec = Exec::new().idempotent();
+    let mut run = pin!(pipeline.execute_async(
+        |_| {
+            starts.set(starts.get() + 1);
+            let sibling = starts.get() == 2;
+            let guard = DropCount(drops.clone());
+            let armed = &armed;
+            async move {
+                let _guard = guard;
+                // Neither branch wakes: the ordinary ready queue stays empty.
+                poll_fn(move |_| {
+                    if sibling && armed.get() {
+                        Poll::Ready(Ok(()))
+                    } else {
+                        Poll::Pending
+                    }
+                })
+                .await
+            }
+        },
+        &exec,
+        |_| Class::Unhandled,
+        |_| {},
+        || 0,
+        |delay| {
+            let armed = &armed;
+            let samples = &samples;
+            poll_fn(move |_| {
+                if delay.is_zero() {
+                    return Poll::Ready(());
+                }
+                if !armed.get() {
+                    return Poll::Pending;
+                }
+                samples.set(samples.get() + 1);
+                // Pending at the outer race and ordinary drain sample;
+                // Ready at the immediately following interruption check.
+                if samples.get() >= 3 {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            })
+        },
+    ));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(run.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(starts.get(), 2);
+    armed.set(true);
+    let mut outcome = None;
+    for _ in 0..3 {
+        if let Poll::Ready(result) = run.as_mut().poll(&mut cx) {
+            outcome = Some(result);
+            break;
+        }
+    }
+    let outcome = outcome.expect("bounded forced scan must finish");
+    assert!(samples.get() >= 3);
+    assert!(matches!(outcome, Outcome::Success { .. }));
+    assert_eq!(outcome.attempts(), 2);
+    assert_eq!(drops.get(), 2, "silent winner and pending loser cleaned up");
+}
+
+#[test]
+fn first_hedge_poll_interrupt_scans_primary_before_clearing() {
+    let timer = Gate::default();
+    let polls = Cell::new(0);
+    let drops = Rc::new(Cell::new(0));
+    let pipeline = Pipeline::<(), ()>::new([
+        Policy::timeout(Duration::from_secs(1)),
+        Policy::hedge(2, Duration::ZERO).unwrap(),
+    ]);
+    let exec = Exec::new().idempotent();
+    let mut run = pin!(pipeline.execute_async(
+        |_| {
+            let guard = DropCount(drops.clone());
+            let timer = &timer;
+            let polls = &polls;
+            async move {
+                let _guard = guard;
+                poll_fn(move |_| {
+                    polls.set(polls.get() + 1);
+                    timer.open();
+                    if polls.get() == 1 {
+                        Poll::Pending
+                    } else {
+                        Poll::Ready(Ok(()))
+                    }
+                })
+                .await
+            }
+        },
+        &exec,
+        |_| Class::Unhandled,
+        |_| {},
+        || 0,
+        |_| timer.wait(),
+    ));
+    let Poll::Ready(outcome) = run.as_mut().poll(&mut Context::from_waker(Waker::noop())) else {
+        panic!("single started branch scan must finish");
+    };
+    assert!(matches!(outcome, Outcome::Success { .. }));
+    assert_eq!(outcome.attempts(), 1);
+    assert_eq!(drops.get(), 1);
+}
+
+#[test]
+fn interrupted_pending_hedges_complete_scan_without_wake_loop() {
+    const COUNT: u32 = 65;
+    let cancel = Cancellation::new();
+    let exec = Exec::new().idempotent().cancellation(&cancel);
+    let pipeline = Pipeline::<(), ()>::new([Policy::hedge(COUNT, Duration::ZERO).unwrap()]);
+    let starts = Cell::new(0);
+    let polls = Cell::new(0);
+    let drops = Rc::new(Cell::new(0));
+    let mut run = pin!(pipeline.execute_async(
+        |_| {
+            starts.set(starts.get() + 1);
+            let guard = DropCount(drops.clone());
+            let polls = &polls;
+            async move {
+                let _guard = guard;
+                poll_fn(move |_| {
+                    polls.set(polls.get() + 1);
+                    Poll::Pending
+                })
+                .await
+            }
+        },
+        &exec,
+        |_| Class::Unhandled,
+        |_| {},
+        || 0,
+        |_| ready(()),
+    ));
+    let mut cx = Context::from_waker(Waker::noop());
+    for _ in 0..3 {
+        assert!(run.as_mut().poll(&mut cx).is_pending());
+    }
+    assert_eq!(starts.get(), COUNT);
+    cancel.cancel();
+    for tick in 0..3 {
+        let previous = polls.get();
+        let result = run.as_mut().poll(&mut cx);
+        assert_eq!(polls.get() - previous, if tick < 2 { 32 } else { 1 });
+        if tick < 2 {
+            assert!(result.is_pending());
+        } else {
+            assert!(matches!(result, Poll::Ready(Outcome::Cancelled { .. })));
+        }
+    }
+    assert_eq!(drops.get(), COUNT);
+}
+
+#[test]
 fn cancellation_during_pending_hedge_poll_preserves_silent_success() {
     ordinary_hedge_interruption(false);
 }

@@ -67,6 +67,7 @@ struct HedgeSet<'a, T, E> {
     queue: Option<Arc<HedgeQueue>>,
     active: usize,
     force_cursor: usize,
+    scan_completed: bool,
 }
 
 impl<T, E> HedgeSet<'_, T, E> {
@@ -1048,6 +1049,7 @@ where
         queue: None,
         active: 0,
         force_cursor: 0,
+        scan_completed: false,
     };
     if primary_pending {
         std::future::poll_fn(|cx| {
@@ -1116,7 +1118,18 @@ where
         return Poll::Ready(outcome.with_attempts(frame.attempts.get()));
     }
     if hedge_interrupted(cx, frame) {
-        if frame.scan_pending.get() {
+        // An ordinary drain (or the first-poll bypass) is not proof that
+        // every started branch had its interruption success opportunity.
+        if !inflight.scan_completed {
+            frame.scan_pending.set(true);
+            if let Some(outcome) = take_ready(cx, frame, inflight, last) {
+                inflight.clear();
+                *waiting = None;
+                return Poll::Ready(outcome.with_attempts(frame.attempts.get()));
+            }
+        }
+        if !inflight.scan_completed {
+            cx.waker().wake_by_ref();
             return Poll::Pending;
         }
         inflight.clear();
@@ -1224,7 +1237,7 @@ where
     C: for<'a> FnMut(Classified<'a, E>) -> Class,
 {
     let queue = inflight.queue.as_ref().expect("initialized queue").clone();
-    let force = hedge_interrupted(cx, frame);
+    let force = frame.scan_pending.get() || hedge_interrupted(cx, frame);
     let count = if force {
         inflight.attempts.len()
     } else {
@@ -1283,6 +1296,7 @@ where
     }
     if force {
         inflight.force_cursor += budget;
+        inflight.scan_completed = inflight.force_cursor >= inflight.attempts.len();
     }
     None
 }

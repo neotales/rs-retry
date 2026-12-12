@@ -86,16 +86,19 @@ function main(): number {
       const safeFlow = flow && key && stepsIndent === null && FLOW_SCALAR_KEYS.has(key) &&
         /^\[[^\[\]{}:]+\]$/.test(raw) &&
         raw.slice(1, -1).split(",").every((item) => /^\s*(?:[A-Za-z0-9_.*\/-]+|"[^"{}:\[\]]+"|'[^'{}:\[\]]+')\s*$/.test(item));
-      // Remove quoted scalar contents only for anchor detection (quoted globs
+      // Remove quoted scalar contents only for node-property detection (quoted globs
       // such as "**" are ordinary scalars). Flow delimiters remain forbidden.
-      const unquoted = structure.replace(/"(?:\\.|[^"\\])*"|'(?:''|[^'])*'/g, "SCALAR");
+      const quotedMasked = structure.replace(/"(?:\\.|[^"\\])*"|'(?:''|[^'])*'/g, "SCALAR");
+      // GitHub's implicit if expressions use && between operands; that
+      // operator is not an anchor at a YAML node start.
+      const unquoted = key === "if" ? quotedMasked.replace(/(\S)\s+&&\s+(?=\S)/g, "$1 AND ") : quotedMasked;
       const valueStructure = mapping ? unquoted.replace(/^(?:-\s+)?[A-Za-z0-9_.-]+:\s*/, "") :
         unquoted.replace(/^-\s+/, "");
       if ((!mapping && !sequence) || /[{}]/.test(structure) ||
           (/[\[\]]/.test(structure) && !safeFlow) ||
           /:\s|:$/.test(valueStructure) ||
-          /^[?!](?:\s|[A-Za-z!])/.test(valueStructure) ||
-          /(^|[\s:,])(?:[&*][A-Za-z0-9_-]+|<<:)/.test(unquoted) ||
+          /^%/.test(text) ||
+          /(^|[\s:,\[\]])(?:!|[&*]\S|\?(?:\s|:)|<<:)/.test(unquoted) ||
           /^(?:-\s+)?["'].*["']\s*:/.test(text)) {
         errors.push(`${filePath}:${lineNumber}: unsupported YAML structure; use safe block YAML`);
         continue;

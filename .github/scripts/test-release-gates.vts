@@ -9,12 +9,16 @@ if (!tmp) throw new Error("TMPDIR is required");
 const root = join(tmp, "vjs-waveb-neg");
 mkdirSync(root, { recursive: true });
 let count = 0;
-function check(label: string, script: string, env: Record<string, string>, succeeds: boolean): void {
+function check(label: string, script: string, env: Record<string, string>, succeeds: boolean,
+  rejection?: RegExp): void {
   const result = spawnSync("vjs", [`.github/scripts/${script}.vts`], {
     env: { ...process.env, ...env }, encoding: "utf8",
   });
   if (result.error || result.status === null || (result.status === 0) !== succeeds) {
     throw new Error(`${label}: unexpected exit ${result.status}: ${result.error ?? ""}\n${result.stdout}\n${result.stderr}`);
+  }
+  if (rejection && !rejection.test(`${result.stdout}\n${result.stderr}`)) {
+    throw new Error(`${label}: missing expected rejection ${rejection}\n${result.stdout}\n${result.stderr}`);
   }
   count++;
   console.log(`ok: ${label}`);
@@ -26,7 +30,18 @@ try {
   mkdirSync(actions, { recursive: true });
   const sha = "a".repeat(40);
   const digest = "b".repeat(64);
-  const pinCases: [string, string, boolean][] = [
+  const pinCases: [string, string, boolean, RegExp?][] = [
+    ["verbatim tag", "name: !<tag:yaml.org,2002:str> Demo", false, /unsupported YAML/],
+    ["non-ASCII anchor", "name: &α Demo", false, /unsupported YAML/],
+    ["non-ASCII alias", "name: *α", false, /unsupported YAML/],
+    ["secondary tag", "name: !!str Demo", false, /unsupported YAML/],
+    ["named tag after whitespace", "name: Demo !custom value", false, /unsupported YAML/],
+    ["sequence anchor", "- &α Demo", false, /unsupported YAML/],
+    ["sequence alias", "- *α", false, /unsupported YAML/],
+    ["YAML directive", "%YAML 1.2", false, /unsupported YAML/],
+    ["explicit mapping key", "name: ? key", false, /unsupported YAML/],
+    ["compact explicit mapping key", "name: ?: value", false, /unsupported YAML/],
+    ["quoted node indicators", 'name: "!tag &α *α ? key"\nother: \'!custom &α *α\' # !tag &α *α', true],
     ["flow floating", "steps: [{ uses: actions/checkout@v7 }]", false],
     ["multiple flow entries", `steps: [{ uses: ./.github/actions/setup-vjs }, { uses: actions/checkout@v7 }]`, false],
     ["quoted flow key", 'steps: [{ "uses": actions/checkout@v7 }]', false],
@@ -64,9 +79,9 @@ try {
     ["commented flow ignored", `# steps: [{ uses: actions/checkout@v7 }]\n- uses: ./local`, true],
     ["hash inside quotes", `- uses: "actions/checkout@${sha} # not a comment"`, false],
   ];
-  for (const [label, line, pass] of pinCases) {
+  for (const [label, line, pass, rejection] of pinCases) {
     writeFileSync(join(actions, "fixture.yml"), `${line}\n`);
-    check(label, "check-action-pins", { ACTION_PINS_DIR: actions }, pass);
+    check(label, "check-action-pins", { ACTION_PINS_DIR: actions }, pass, rejection);
   }
 
   const source = JSON.parse(readFileSync(process.env.METADATA_PATH ?? join(tmp, "meta.json"), "utf8"));
