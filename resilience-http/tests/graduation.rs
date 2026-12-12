@@ -202,10 +202,11 @@ fn rfc850_relative_pivot_and_exact_fifty_year_boundary() {
         parse("Monday, 15-Jun-76 12:00:01 GMT", now, Duration::MAX),
         Some(Duration::ZERO)
     );
+    // Windows SystemTime has 100 ns FILETIME resolution.
     assert_eq!(
         parse(
             "Monday, 15-Jun-76 12:00:00 GMT",
-            now - Duration::from_nanos(1),
+            now - Duration::from_micros(1),
             Duration::MAX
         ),
         Some(Duration::ZERO)
@@ -213,14 +214,14 @@ fn rfc850_relative_pivot_and_exact_fifty_year_boundary() {
     assert_eq!(
         parse(
             "Monday, 15-Jun-76 12:00:00 GMT",
-            now + Duration::from_nanos(1),
+            now + Duration::from_micros(1),
             Duration::MAX
         ),
         Some(
             boundary
                 .duration_since(now)
                 .unwrap()
-                .checked_sub(Duration::from_nanos(1))
+                .checked_sub(Duration::from_micros(1))
                 .unwrap()
         )
     );
