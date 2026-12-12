@@ -36,7 +36,7 @@ use std::time::Duration;
 use neotales_retry::{Delay, RetryDecision, RetryOptions, RetryPolicy};
 
 let ms = Duration::from_millis;
-let policy = RetryPolicy::new(3, Delay::Exponential { base: ms(10), max: ms(100) }).unwrap();
+let policy = RetryPolicy::new(3, Delay::exponential(ms(10), ms(100))).unwrap();
 let mut waits = Vec::new();
 let report = policy.run_report(
 	|| Err::<(), _>("busy"),
@@ -57,7 +57,7 @@ use std::time::Duration;
 use neotales_retry::{Delay, RetryPolicy};
 
 let ms = Duration::from_millis;
-let policy = RetryPolicy::new(3, Delay::FullJitter { base: ms(10), max: ms(100) }).unwrap();
+let policy = RetryPolicy::new(3, Delay::full_jitter(ms(10), ms(100))).unwrap();
 let mut delays = policy.delays();
 assert_eq!(delays.next_delay(|| u64::MAX), ms(10));
 assert_eq!(delays.next_delay(|| u64::MAX), ms(20));

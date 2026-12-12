@@ -64,7 +64,7 @@ fn local_async_retry_accepts_non_send_callbacks_and_futures() {
     let count = std::rc::Rc::new(std::cell::Cell::new(0));
     let operation_count = count.clone();
     let sleeper_count = count.clone();
-    let policy = RetryPolicy::new(2, Delay::Fixed(Duration::ZERO)).unwrap();
+    let policy = RetryPolicy::new(2, Delay::fixed(Duration::ZERO)).unwrap();
     let pipeline = Pipeline::<u32, ()>::new([Policy::retry(policy)]);
     let outcome = drive(pipeline.execute_async(
         move |_| {
@@ -156,7 +156,7 @@ fn caller_cancelled_before_execution() {
 
 #[test]
 fn retry_result() {
-    let policy = RetryPolicy::new(3, Delay::Fixed(Duration::from_millis(1))).expect("attempts");
+    let policy = RetryPolicy::new(3, Delay::fixed(Duration::from_millis(1))).expect("attempts");
     let pipeline = Pipeline::new([Policy::retry(policy)]);
     let mut attempts = 0_u32;
     let outcome = sync_run(
@@ -183,7 +183,7 @@ fn retry_result() {
 
 #[test]
 fn retry_unhandled_stops() {
-    let policy = RetryPolicy::new(4, Delay::Fixed(Duration::from_millis(1))).expect("attempts");
+    let policy = RetryPolicy::new(4, Delay::fixed(Duration::from_millis(1))).expect("attempts");
     let pipeline = Pipeline::new([Policy::retry(policy)]);
     let mut attempts = 0_u32;
     let outcome = sync_run(
@@ -208,7 +208,7 @@ fn retry_unhandled_stops() {
 
 #[test]
 fn retry_exhausted() {
-    let policy = RetryPolicy::new(3, Delay::Fixed(Duration::from_millis(1))).expect("attempts");
+    let policy = RetryPolicy::new(3, Delay::fixed(Duration::from_millis(1))).expect("attempts");
     let pipeline = Pipeline::new([Policy::retry(policy)]);
     let mut attempts = 0_u32;
     let outcome = sync_run(
@@ -446,7 +446,7 @@ fn hedge_unsafe_rejects() {
 
 #[test]
 fn timeout_around_retry_is_one_deadline() {
-    let retry = RetryPolicy::new(5, Delay::Fixed(Duration::from_millis(10))).expect("attempts");
+    let retry = RetryPolicy::new(5, Delay::fixed(Duration::from_millis(10))).expect("attempts");
     let pipeline = Pipeline::new([
         Policy::timeout(Duration::from_millis(50)),
         Policy::retry(retry),
@@ -476,7 +476,7 @@ fn timeout_around_retry_is_one_deadline() {
 
 #[test]
 fn retry_around_timeout_is_a_deadline_per_attempt() {
-    let retry = RetryPolicy::new(3, Delay::Fixed(Duration::from_millis(10))).expect("attempts");
+    let retry = RetryPolicy::new(3, Delay::fixed(Duration::from_millis(10))).expect("attempts");
     let pipeline = Pipeline::new([
         Policy::retry(retry),
         Policy::timeout(Duration::from_millis(5)),
@@ -764,7 +764,7 @@ fn gate(ready: bool) -> Pin<Box<dyn Future<Output = ()> + Send>> {
 #[test]
 fn sync_timeout_around_retry_is_one_deadline() {
     let clock = Arc::new(ManualClock::new());
-    let retry = RetryPolicy::new(3, Delay::Fixed(Duration::from_millis(10))).unwrap();
+    let retry = RetryPolicy::new(3, Delay::fixed(Duration::from_millis(10))).unwrap();
     let pipeline = Pipeline::new([
         Policy::timeout(Duration::from_millis(5)),
         Policy::retry(retry),
@@ -796,7 +796,7 @@ fn sync_timeout_around_retry_is_one_deadline() {
 fn retry_reports_attempts_before_rejection_sync_and_async() {
     for asynchronous in [false, true] {
         let limiter = RateLimiter::fixed_window(1, Duration::from_secs(60)).unwrap();
-        let retry = RetryPolicy::new(2, Delay::Fixed(Duration::ZERO)).unwrap();
+        let retry = RetryPolicy::new(2, Delay::fixed(Duration::ZERO)).unwrap();
         let pipeline = Pipeline::new([Policy::retry(retry), Policy::rate_limit(limiter)]);
         let outcome = if asynchronous {
             drive(pipeline.execute_async(

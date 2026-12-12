@@ -78,7 +78,7 @@ pub enum Reason {
     AsyncOnly,
     /// Policy nesting exceeded the execution stack bound.
     PolicyDepthExceeded,
-    /// Another attempt was scheduled.
+    /// A retry wait was scheduled; another attempt may never start.
     Retry,
     /// An additional hedge was started.
     Hedge,
@@ -109,6 +109,8 @@ pub enum OutcomeKind {
 /// Observers receive this by shared reference and cannot replace the policy
 /// result. Unwinding observer panics are caught; `panic = "abort"` and panicking
 /// panic-payload destructors cannot be isolated.
+/// Panic hooks still run before unwinding is caught. Concurrent callback delivery
+/// order is unspecified, including breaker transition observations.
 /// The event names the outcome, the attempt, and the reason. It does not contain
 /// a payload, a credential, or an error's display text.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -125,7 +127,7 @@ pub struct Event {
 /// The single terminal result of an execution.
 ///
 /// Exactly one of success, failure, cancelled, timed out, or rejected.
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 #[must_use = "an outcome is the execution result"]
 #[non_exhaustive]
 pub enum Outcome<T, E> {

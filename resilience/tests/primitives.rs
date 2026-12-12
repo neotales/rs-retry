@@ -5,8 +5,9 @@ use std::{
     future::Future,
     pin::{Pin, pin},
     sync::{
-        Arc, Barrier, Mutex,
+        Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
+        mpsc,
     },
     task::{Context, Poll, Wake, Waker},
     time::{Duration, Instant},
@@ -15,11 +16,12 @@ use std::{
 fn run<F: Future>(future: F) -> F::Output {
     let mut future = pin!(future);
     let mut cx = Context::from_waker(Waker::noop());
-    loop {
+    for _ in 0..512 {
         if let Poll::Ready(result) = future.as_mut().poll(&mut cx) {
             return result;
         }
     }
+    panic!("bounded store driver exhausted");
 }
 fn poll<F: Future + Unpin>(future: &mut F) -> Poll<F::Output> {
     Pin::new(future).poll(&mut Context::from_waker(Waker::noop()))
@@ -203,21 +205,26 @@ fn breaker_probe_ignore_has_no_duplicate_transition_and_owned_permits_are_send()
 fn breaker_concurrent_failures_emit_exactly_one_open() {
     let breaker = CircuitBreaker::new(1, Duration::from_secs(60)).unwrap();
     let guards: Vec<_> = (0..8).map(|_| breaker.try_admit().unwrap()).collect();
-    let barrier = Arc::new(Barrier::new(guards.len()));
+    let (completed, results) = mpsc::channel();
     let threads: Vec<_> = guards
         .into_iter()
         .map(|guard| {
-            let barrier = barrier.clone();
+            let completed = completed.clone();
             std::thread::spawn(move || {
-                barrier.wait();
-                guard.failure()
+                completed.send(guard.failure()).unwrap();
             })
         })
         .collect();
-    let transitions: Vec<_> = threads
-        .into_iter()
-        .filter_map(|t| t.join().unwrap())
+    let transitions: Vec<_> = (0..threads.len())
+        .filter_map(|_| {
+            results
+                .recv_timeout(Duration::from_secs(5))
+                .expect("breaker worker stalled")
+        })
         .collect();
+    for thread in threads {
+        thread.join().unwrap();
+    }
     assert_eq!(transitions, [Reason::BreakerOpen]);
     assert_eq!(breaker.state(), BreakerState::Open);
 }
@@ -440,10 +447,7 @@ fn gcra_clock_overflow_cannot_bypass_limits_and_store_ttl_does_not_wrap() {
 #[test]
 fn memory_store_is_bounded_at_1023_1024_1025_and_churn_reclaims_capacity() {
     let clock = Arc::new(ManualWallClock::new());
-    let limits = InMemoryStoreLimits {
-        max_entries: 1024,
-        ..InMemoryStoreLimits::default()
-    };
+    let limits = InMemoryStoreLimits::default().with_max_entries(1024);
     let store = InMemoryRateLimitStore::with_clock_and_limits(clock.clone(), limits);
     for index in 0..1024 {
         assert!(
@@ -483,11 +487,12 @@ fn memory_store_is_bounded_at_1023_1024_1025_and_churn_reclaims_capacity() {
         clock.advance(Duration::from_nanos(1));
         assert_eq!(store.prune_expired(), 1023);
     }
-    let small = InMemoryRateLimitStore::with_limits(InMemoryStoreLimits {
-        max_entries: 1,
-        max_key_bytes: 3,
-        max_value_bytes: 2,
-    });
+    let small = InMemoryRateLimitStore::with_limits(
+        InMemoryStoreLimits::default()
+            .with_max_entries(1)
+            .with_max_key_bytes(3)
+            .with_max_value_bytes(2),
+    );
     assert_eq!(
         run(small.get("long")),
         Err(RateLimitStoreError::KeyTooLarge)
@@ -555,7 +560,7 @@ impl RateLimitStore for ConflictStore {
         self.0.fetch_add(1, Ordering::SeqCst);
         Box::pin(async { Ok(false) })
     }
-    fn forget<'a>(&'a self, _: &'a str) -> StoreFuture<'a, Result<(), RateLimitStoreError>> {
+    fn delete<'a>(&'a self, _: &'a str) -> StoreFuture<'a, Result<(), RateLimitStoreError>> {
         Box::pin(async { Ok(()) })
     }
 }
@@ -567,7 +572,10 @@ fn cas_budget_stops_without_final_sleep_or_key_leak() {
         .with_cas_retry_policy(CasRetryPolicy::new(3, Duration::ZERO).unwrap());
     let error =
         run(limiter.attempt("secret-sentinel", GcraLimit::per_second(1).unwrap())).unwrap_err();
-    assert_eq!(error, RateLimitError::ContentionExceeded { attempts: 3 });
+    assert!(matches!(
+        error,
+        RateLimitError::ContentionExceeded { attempts: 3, .. }
+    ));
     assert_eq!(limiter.store().0.load(Ordering::SeqCst), 3);
     assert_eq!(sleeper.0.load(Ordering::SeqCst), 2);
     assert!(!format!("{error:?} {error}").contains("secret-sentinel"));
@@ -603,8 +611,8 @@ impl RateLimitStore for DelayedRead {
     ) -> StoreFuture<'a, Result<bool, RateLimitStoreError>> {
         self.store.compare_and_swap(key, current, new, ttl)
     }
-    fn forget<'a>(&'a self, key: &'a str) -> StoreFuture<'a, Result<(), RateLimitStoreError>> {
-        self.store.forget(key)
+    fn delete<'a>(&'a self, key: &'a str) -> StoreFuture<'a, Result<(), RateLimitStoreError>> {
+        self.store.delete(key)
     }
 }
 #[test]
@@ -627,7 +635,7 @@ fn gcra_samples_clock_after_delayed_read() {
 }
 
 #[test]
-fn sequential_denial_restores_exact_debt_and_empty_duplicates_are_defined() {
+fn sequential_denial_retains_debt_and_empty_duplicates_are_defined() {
     let clock = Arc::new(ManualWallClock::new());
     let limiter =
         GcraRateLimiter::in_memory_with_clock(clock.clone(), InMemoryStoreLimits::default());
@@ -652,22 +660,21 @@ fn sequential_denial_restores_exact_debt_and_empty_duplicates_are_defined() {
     }
     let previous = run(limiter.store().get("fast")).unwrap();
     let SequentialDecision::Incomplete {
-        completed,
+        acquired,
         failed_index,
         cause,
-        uncompensated,
+        ..
     } = run(limiter.attempt_sequential(&[("fast", fast), ("tight", tight)])).unwrap()
     else {
         panic!("expected denial");
     };
-    assert_eq!(completed.len(), 1);
+    assert_eq!(acquired.len(), 1);
     assert_eq!(failed_index, 1);
     assert!(matches!(cause, SequentialCause::Denied(_)));
-    assert_eq!(uncompensated, []);
-    assert_eq!(run(limiter.store().get("fast")).unwrap(), previous);
+    assert_ne!(run(limiter.store().get("fast")).unwrap(), previous);
     assert_eq!(
         allowed(run(limiter.check("fast", fast)).unwrap()).remaining(),
-        3
+        2
     );
     run(limiter.hit("tight", tight)).unwrap();
     assert!(matches!(
@@ -694,7 +701,6 @@ struct FaultStore {
     memory: InMemoryRateLimitStore,
     error: bool,
     interfere: bool,
-    rollback_error: bool,
 }
 impl RateLimitStore for FaultStore {
     fn get<'a>(
@@ -705,15 +711,11 @@ impl RateLimitStore for FaultStore {
             if key == "later" {
                 if self.interfere {
                     let previous = self.memory.get("first").await?.unwrap();
-                    let newer = (previous.parse::<u64>().unwrap() + 1).to_string();
+                    // Frozen-clock ABA: delete and recreate identical decimal TAT.
+                    self.memory.delete("first").await?;
                     assert!(
                         self.memory
-                            .compare_and_swap(
-                                "first",
-                                Some(&previous),
-                                newer,
-                                Duration::from_secs(60)
-                            )
+                            .compare_and_swap("first", None, previous, Duration::from_secs(60))
                             .await?
                     );
                 }
@@ -731,71 +733,111 @@ impl RateLimitStore for FaultStore {
         new: String,
         ttl: Duration,
     ) -> StoreFuture<'a, Result<bool, RateLimitStoreError>> {
-        Box::pin(async move {
-            if self.rollback_error && key == "first" && current.is_some() {
-                return Err(RateLimitStoreError::new("injected rollback failure"));
-            }
-            self.memory.compare_and_swap(key, current, new, ttl).await
-        })
+        self.memory.compare_and_swap(key, current, new, ttl)
     }
-    fn forget<'a>(&'a self, key: &'a str) -> StoreFuture<'a, Result<(), RateLimitStoreError>> {
-        self.memory.forget(key)
+    fn delete<'a>(&'a self, key: &'a str) -> StoreFuture<'a, Result<(), RateLimitStoreError>> {
+        self.memory.delete(key)
     }
 }
 #[test]
-fn sequential_error_and_denial_compensate_only_matching_writes_and_report_failures() {
+fn sequential_error_and_denial_never_refund_replacement_charges() {
     for error in [false, true] {
         for interfere in [false, true] {
-            for rollback_error in [false, true] {
-                let clock = Arc::new(ManualWallClock::new());
-                let now = clock.now_nanos();
-                let store = InMemoryRateLimitStore::with_clock(clock.clone());
-                let limiter = GcraRateLimiter::new(FaultStore {
-                    memory: store.clone(),
-                    error,
-                    interfere,
-                    rollback_error,
-                })
-                .with_clock(clock);
-                let limit = GcraLimit::per_second(1).unwrap();
-                // Saturate the later key to force denial when not injecting an error.
-                assert!(store_compare(&store, "later", now + 1_000_000_000));
-                let SequentialDecision::Incomplete {
-                    completed,
-                    failed_index,
-                    cause,
-                    uncompensated,
-                } = run(limiter.attempt_sequential(&[("first", limit), ("later", limit)])).unwrap()
-                else {
-                    panic!("expected stop");
-                };
-                assert_eq!(completed.len(), 1);
-                assert_eq!(failed_index, 1);
-                if error {
-                    assert!(matches!(cause, SequentialCause::Error(_)));
-                } else {
-                    assert!(matches!(cause, SequentialCause::Denied(_)));
-                }
-                let final_tat = run(store.get("first"))
-                    .unwrap()
-                    .unwrap()
-                    .parse::<u64>()
-                    .unwrap();
-                if interfere || rollback_error {
-                    assert_eq!(uncompensated.len(), 1);
-                    assert_eq!(uncompensated[0].key, "first");
-                    assert_eq!(uncompensated[0].error.is_some(), rollback_error);
-                    assert_eq!(final_tat, now + 1_000_000_000 + u64::from(interfere));
-                } else {
-                    assert_eq!(uncompensated, []);
-                    assert_eq!(final_tat, now);
-                }
+            let clock = Arc::new(ManualWallClock::new());
+            let now = clock.now_nanos();
+            let store = InMemoryRateLimitStore::with_clock(clock.clone());
+            let limiter = GcraRateLimiter::new(FaultStore {
+                memory: store.clone(),
+                error,
+                interfere,
+            })
+            .with_clock(clock);
+            let limit = GcraLimit::per_second(1).unwrap();
+            // Saturate the later key to force denial when not injecting an error.
+            assert!(store_compare(&store, "later", now + 1_000_000_000));
+            let SequentialDecision::Incomplete {
+                acquired,
+                failed_index,
+                cause,
+                ..
+            } = run(limiter.attempt_sequential(&[("first", limit), ("later", limit)])).unwrap()
+            else {
+                panic!("expected stop");
+            };
+            assert_eq!(acquired.len(), 1);
+            assert_eq!(failed_index, 1);
+            if error {
+                assert!(matches!(cause, SequentialCause::Error(_)));
+            } else {
+                assert!(matches!(cause, SequentialCause::Denied(_)));
             }
+            let final_tat = run(store.get("first"))
+                .unwrap()
+                .unwrap()
+                .parse::<u64>()
+                .unwrap();
+            assert_eq!(final_tat, now + 1_000_000_000);
         }
     }
 }
 fn store_compare(store: &InMemoryRateLimitStore, key: &str, tat: u64) -> bool {
     run(store.compare_and_swap(key, None, tat.to_string(), Duration::from_secs(60))).unwrap()
+}
+
+#[test]
+fn two_bulkhead_releases_reserve_distinct_waiters_despite_spurious_polls() {
+    let bulkhead = Bulkhead::new(2, 3);
+    let first = bulkhead.try_acquire().unwrap();
+    let second = bulkhead.try_acquire().unwrap();
+    let mut a = bulkhead.acquire_async();
+    let mut b = bulkhead.acquire_async();
+    let mut c = bulkhead.acquire_async();
+    let mut cx = Context::from_waker(Waker::noop());
+    for _ in 0..16 {
+        // Spurious task wakes/polls must neither grant nor duplicate a ticket.
+        cx.waker().wake_by_ref();
+        assert!(Pin::new(&mut a).poll(&mut cx).is_pending());
+        assert!(Pin::new(&mut b).poll(&mut cx).is_pending());
+        assert!(Pin::new(&mut c).poll(&mut cx).is_pending());
+    }
+    assert!(matches!(
+        run(bulkhead.acquire_async()),
+        Err(BulkheadAcquireError::Full)
+    ));
+    let (done, received) = mpsc::channel();
+    let release_a = done.clone();
+    let a_thread = std::thread::spawn(move || {
+        drop(first);
+        release_a.send(()).unwrap();
+    });
+    let b_thread = std::thread::spawn(move || {
+        drop(second);
+        done.send(()).unwrap();
+    });
+    for _ in 0..2 {
+        received
+            .recv_timeout(Duration::from_secs(5))
+            .expect("release stalled");
+    }
+    a_thread.join().unwrap();
+    b_thread.join().unwrap();
+    assert!(
+        bulkhead.try_acquire().is_none(),
+        "released slots remain reserved"
+    );
+    assert!(Pin::new(&mut c).poll(&mut cx).is_pending());
+    let Poll::Ready(Ok(a_permit)) = Pin::new(&mut a).poll(&mut cx) else {
+        panic!("first reservation lost");
+    };
+    let Poll::Ready(Ok(b_permit)) = Pin::new(&mut b).poll(&mut cx) else {
+        panic!("second reservation lost");
+    };
+    drop(a_permit);
+    let Poll::Ready(Ok(c_permit)) = Pin::new(&mut c).poll(&mut cx) else {
+        panic!("third reservation stranded");
+    };
+    drop((b_permit, c_permit));
+    assert!(bulkhead.try_acquire().is_some());
 }
 
 #[derive(Default)]

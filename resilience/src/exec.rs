@@ -66,6 +66,7 @@ struct HedgeSet<'a, T, E> {
     attempts: Vec<HedgeAttempt<'a, T, E>>,
     queue: Option<Arc<HedgeQueue>>,
     active: usize,
+    force_cursor: usize,
 }
 
 impl<T, E> HedgeSet<'_, T, E> {
@@ -183,15 +184,19 @@ where
         bulkhead_cancellation: exec.cancellation_option(),
         cancellation,
         clock: exec.clock_ref(),
-        observed: Cell::new(false),
-        checkpointed: Cell::new(false),
+        observed: Cell::new(None),
+        next_scope: Cell::new(0),
         interrupted: Cell::new(false),
         hedge_budget: Cell::new(32),
+        hedge_poll_budget: Cell::new(32),
+        scan_pending: Cell::new(false),
     };
     let frame = SyncFrame {
         shared: &shared,
         deadline: None,
         observed: None,
+        owner: 0,
+        scope_id: 0,
     };
     let outcome = prefer_caller(cancellation, dispatch_sync(policies, 0, &frame))
         .with_attempts(frame.attempts.get());
@@ -213,17 +218,20 @@ struct Shared<'a, Make, C, O, R, S> {
     bulkhead_cancellation: Option<&'a Cancellation>,
     cancellation: &'a Cancellation,
     clock: &'a dyn Clock,
-    observed: Cell<bool>,
-    // Monotonic across branches: a sibling cannot clear another's barrier.
-    checkpointed: Cell<bool>,
+    observed: Cell<Option<u64>>,
+    next_scope: Cell<u64>,
     interrupted: Cell<bool>,
     hedge_budget: Cell<u32>,
+    hedge_poll_budget: Cell<u32>,
+    scan_pending: Cell<bool>,
 }
 
 struct SyncFrame<'a, Make, C, O, R, S> {
     shared: &'a Shared<'a, Make, C, O, R, S>,
     deadline: Option<Instant>,
-    observed: Option<Rc<Cell<bool>>>,
+    observed: Option<Rc<Cell<Option<u64>>>>,
+    owner: u64,
+    scope_id: u64,
 }
 
 impl<'a, Make, C, O, R, S> std::ops::Deref for SyncFrame<'a, Make, C, O, R, S> {
@@ -237,14 +245,24 @@ impl<Make, C, O, R, S> SyncFrame<'_, Make, C, O, R, S> {
     // Owned scope state is the RAII guard: unwinding only drops this frame,
     // never leaving mutable deadline or observation state on its parent.
     fn scoped(&self, limit: Duration) -> Option<Self> {
+        let scope_id = self.next_scope.get() + 1;
+        self.next_scope.set(scope_id);
+        let own = self.clock.now().checked_add(limit)?;
+        let inherits = self.deadline.is_some_and(|parent| parent <= own);
         Some(Self {
             shared: self.shared,
-            deadline: Some(deadline(self.clock.now(), self.deadline, limit)?),
-            observed: Some(Rc::new(Cell::new(false))),
+            deadline: Some(self.deadline.map_or(own, |parent| parent.min(own))),
+            observed: if inherits {
+                self.observed.clone()
+            } else {
+                Some(Rc::new(Cell::new(None)))
+            },
+            owner: if inherits { self.owner } else { scope_id },
+            scope_id,
         })
     }
 
-    fn observation(&self) -> &Cell<bool> {
+    fn observation(&self) -> &Cell<Option<u64>> {
         self.observed.as_deref().unwrap_or(&self.shared.observed)
     }
 }
@@ -445,7 +463,7 @@ where
         frame.cancellation,
         dispatch_sync(policies, index + 1, frame),
     );
-    if !handled(&frame.classifier, &outcome) {
+    if frame.observation().get().is_some() || !handled(&frame.classifier, &outcome) {
         return outcome;
     }
     apply_fallback(fallback, frame, outcome.attempt())
@@ -492,16 +510,21 @@ where
         bulkhead_cancellation: exec.cancellation_option(),
         cancellation,
         clock: exec.clock_ref(),
-        observed: Cell::new(false),
-        checkpointed: Cell::new(false),
+        observed: Cell::new(None),
+        next_scope: Cell::new(0),
         interrupted: Cell::new(false),
         hedge_budget: Cell::new(32),
+        hedge_poll_budget: Cell::new(32),
+        scan_pending: Cell::new(false),
     };
     let frame = AsyncFrame {
         shared: &shared,
         deadline: None,
         observed: None,
         hedge_launch: None,
+        owner: 0,
+        scope_id: 0,
+        barrier: None,
     };
     // This scope drops the operation, backoff, admissions and hedge losers
     // before the terminal observer is invoked.
@@ -518,6 +541,8 @@ where
             // One budget across the entire tree, not 32 launches per nested
             // hedge scope (which would still grow exponentially in one poll).
             frame.hedge_budget.set(32);
+            frame.hedge_poll_budget.set(32);
+            frame.scan_pending.set(false);
             if let Some(cancel) = frame.bulkhead_cancellation {
                 registration.update(cancel, cx.waker());
             }
@@ -526,7 +551,7 @@ where
             if let Poll::Ready(outcome) = run.as_mut().poll(cx) {
                 return Poll::Ready(prefer_caller(cancellation, outcome));
             }
-            if cancellation.is_cancelled() {
+            if cancellation.is_cancelled() && !frame.scan_pending.get() {
                 return Poll::Ready(cancelled(frame.attempts.get()));
             }
             Poll::Pending
@@ -538,11 +563,16 @@ where
     outcome
 }
 
+type DeadlineBarrier<'a> = dyn Fn(&mut Context<'_>, bool) -> bool + 'a;
+
 struct AsyncFrame<'a, Make, C, O, R, Sleep> {
     shared: &'a Shared<'a, Make, C, O, R, Sleep>,
     deadline: Option<Instant>,
-    observed: Option<Rc<Cell<bool>>>,
+    observed: Option<Rc<Cell<Option<u64>>>>,
     hedge_launch: Option<Rc<Cell<bool>>>,
+    owner: u64,
+    scope_id: u64,
+    barrier: Option<&'a DeadlineBarrier<'a>>,
 }
 
 impl<'a, Make, C, O, R, S> std::ops::Deref for AsyncFrame<'a, Make, C, O, R, S> {
@@ -555,14 +585,21 @@ impl<'a, Make, C, O, R, S> std::ops::Deref for AsyncFrame<'a, Make, C, O, R, S> 
 impl<Make, C, O, R, S> AsyncFrame<'_, Make, C, O, R, S> {
     fn scoped(&self, limit: Duration) -> Option<Self> {
         let mut scope = self.fork();
-        scope.deadline = Some(deadline(self.clock.now(), self.deadline, limit)?);
-        scope.observed = Some(Rc::new(Cell::new(false)));
+        let scope_id = self.next_scope.get() + 1;
+        self.next_scope.set(scope_id);
+        let own = self.clock.now().checked_add(limit)?;
+        let inherits = self.deadline.is_some_and(|parent| parent <= own);
+        scope.deadline = Some(self.deadline.map_or(own, |parent| parent.min(own)));
+        if !inherits {
+            scope.observed = Some(Rc::new(Cell::new(None)));
+            scope.owner = scope_id;
+        }
+        scope.scope_id = scope_id;
         Some(scope)
     }
 
     fn branch(&self, extra: bool) -> Self {
         let mut branch = self.fork();
-        branch.observed = Some(Rc::new(Cell::new(false)));
         branch.hedge_launch = if extra {
             Some(Rc::new(Cell::new(true)))
         } else {
@@ -577,10 +614,38 @@ impl<Make, C, O, R, S> AsyncFrame<'_, Make, C, O, R, S> {
             deadline: self.deadline,
             observed: self.observed.clone(),
             hedge_launch: self.hedge_launch.clone(),
+            owner: self.owner,
+            scope_id: self.scope_id,
+            barrier: self.barrier,
         }
     }
 
-    fn observation(&self) -> &Cell<bool> {
+    fn with_barrier<'b>(
+        &'b self,
+        barrier: &'b DeadlineBarrier<'b>,
+    ) -> AsyncFrame<'b, Make, C, O, R, S> {
+        AsyncFrame {
+            shared: self.shared,
+            deadline: self.deadline,
+            observed: self.observed.clone(),
+            hedge_launch: self.hedge_launch.clone(),
+            owner: self.owner,
+            scope_id: self.scope_id,
+            barrier: Some(barrier),
+        }
+    }
+
+    async fn blocked(&self, starts_leaf: bool) -> bool {
+        std::future::poll_fn(|cx| {
+            Poll::Ready(
+                self.interrupted.get()
+                    || self.barrier.is_some_and(|barrier| barrier(cx, starts_leaf)),
+            )
+        })
+        .await
+    }
+
+    fn observation(&self) -> &Cell<Option<u64>> {
         self.observed.as_deref().unwrap_or(&self.shared.observed)
     }
 }
@@ -603,10 +668,10 @@ where
     Sleep: FnMut(Duration) -> SleepFut,
     SleepFut: Future<Output = ()>,
 {
-    if frame.cancellation.is_cancelled() {
+    if frame.cancellation.is_cancelled() || frame.interrupted.get() {
         return cancelled(frame.attempts.get());
     }
-    if frame.interrupted.get() {
+    if frame.blocked(false).await {
         // Internal interruption sentinel. The owning timeout produces and
         // classifies the terminal after this subtree has been dropped.
         return cancelled(frame.attempts.get());
@@ -637,7 +702,7 @@ where
     C: for<'a> FnMut(Classified<'a, E>) -> Class,
     O: FnMut(&Event),
 {
-    if frame.cancellation.is_cancelled() {
+    if frame.cancellation.is_cancelled() || frame.blocked(true).await {
         return cancelled(frame.attempts.get());
     }
     let attempt = next_attempt(&frame.attempts);
@@ -711,7 +776,6 @@ where
                         Poll::Ready(())
                     } else {
                         yielded = true;
-                        frame.checkpointed.set(true);
                         cx.waker().wake_by_ref();
                         Poll::Pending
                     }
@@ -744,8 +808,33 @@ where
         let mut sleep = frame.sleep.borrow_mut();
         sleep(limit)
     };
+    let sleeper = RefCell::new(Box::pin(sleeper));
+    let armed = Cell::new(false);
+    let fired = Cell::new(false);
+    let poll_timer = |cx: &mut Context<'_>| {
+        let expired = fired.get() || sleeper.borrow_mut().as_mut().poll(cx).is_ready();
+        fired.set(expired);
+        expired
+    };
+    // The inherited barrier is borrowed by this subtree only. Sampling it at
+    // every new start also catches a timer made ready during an inner poll.
+    let barrier = |cx: &mut Context<'_>, starts_leaf| {
+        let inherited = frame.barrier.is_some_and(|parent| parent(cx, starts_leaf));
+        let expired = armed.get() && poll_timer(cx);
+        if starts_leaf {
+            armed.set(true);
+        }
+        inherited || expired
+    };
+    let scope = scope.with_barrier(&barrier);
     let inner = dispatch_async(policies, index + 1, &scope);
-    let raced = race(inner, sleeper, &scope.checkpointed, &scope.interrupted).await;
+    let timer = |cx: &mut Context<'_>, _| {
+        armed.set(true);
+        // Only this scope's timer may be claimed here. Ancestor barriers gate
+        // starts but propagate to their owner before classification/fallback.
+        poll_timer(cx)
+    };
+    let raced = race(inner, &timer, &scope.interrupted, &scope.scan_pending).await;
     match raced {
         Ok(outcome) => apply_sync_timeout_async(&scope, outcome),
         Err(()) => timeout_won(frame),
@@ -798,7 +887,18 @@ where
         Some(cancel) => bulkhead.acquire_async_with(cancel),
         None => bulkhead.acquire_async(),
     };
-    let Ok(_permit) = acquisition.await else {
+    let mut acquisition = pin!(acquisition);
+    let admitted = std::future::poll_fn(|cx| {
+        if frame.interrupted.get() || frame.barrier.is_some_and(|barrier| barrier(cx, false)) {
+            return Poll::Ready(None);
+        }
+        acquisition.as_mut().poll(cx).map(Some)
+    })
+    .await;
+    let Some(result) = admitted else {
+        return cancelled(frame.attempts.get());
+    };
+    let Ok(_permit) = result else {
         return absent_async(frame);
     };
     dispatch_async(policies, index + 1, frame).await
@@ -843,6 +943,8 @@ where
     let outcome = dispatch_async(policies, index + 1, frame).await;
     if frame.cancellation.is_cancelled()
         || frame.interrupted.get()
+        || frame.blocked(false).await
+        || frame.observation().get().is_some()
         || !handled(&frame.classifier, &outcome)
     {
         return outcome;
@@ -890,11 +992,6 @@ where
     Sleep: FnMut(Duration) -> SleepFut,
     SleepFut: Future<Output = ()>,
 {
-    let wake = Arc::new(PrimaryWake {
-        parent: std::future::poll_fn(|cx| Poll::Ready(cx.waker().clone())).await,
-        state: Mutex::new((false, None)),
-    });
-    let primary_waker = Waker::from(wake.clone());
     let mut primary = pin!(async {
         let branch = frame.branch(false);
         dispatch_async(policies, index + 1, &branch).await
@@ -904,14 +1001,30 @@ where
             cx.waker().wake_by_ref();
             return Poll::Pending;
         }
+        if frame.interrupted.get() || frame.barrier.is_some_and(|barrier| barrier(cx, false)) {
+            return Poll::Ready((
+                Poll::Ready(cancelled(frame.attempts.get())),
+                Arc::new(PrimaryWake {
+                    parent: cx.waker().clone(),
+                    state: Mutex::new((false, None)),
+                }),
+            ));
+        }
         frame.hedge_budget.set(frame.hedge_budget.get() - 1);
-        Poll::Ready(
+        let wake = Arc::new(PrimaryWake {
+            parent: cx.waker().clone(),
+            state: Mutex::new((false, None)),
+        });
+        let primary_waker = Waker::from(wake.clone());
+        Poll::Ready((
             primary
                 .as_mut()
                 .poll(&mut Context::from_waker(&primary_waker)),
-        )
+            wake,
+        ))
     })
     .await;
+    let (first, wake) = first;
     let primary_pending = first.is_pending();
     let mut last = match first {
         Poll::Ready(outcome) => {
@@ -927,6 +1040,7 @@ where
         attempts: Vec::new(),
         queue: None,
         active: 0,
+        force_cursor: 0,
     };
     if primary_pending {
         std::future::poll_fn(|cx| {
@@ -994,7 +1108,10 @@ where
         *waiting = None;
         return Poll::Ready(outcome.with_attempts(frame.attempts.get()));
     }
-    if frame.cancellation.is_cancelled() {
+    if frame.cancellation.is_cancelled() || frame.interrupted.get() {
+        if frame.scan_pending.get() {
+            return Poll::Pending;
+        }
         inflight.clear();
         *waiting = None;
         return Poll::Ready(cancelled(frame.attempts.get()));
@@ -1002,6 +1119,9 @@ where
     // Bound work and allocation per executor tick, including zero-delay timers.
     for _ in 0..32 {
         if *started >= hedge.max {
+            break;
+        }
+        if frame.interrupted.get() || frame.barrier.is_some_and(|barrier| barrier(cx, false)) {
             break;
         }
         if frame.hedge_budget.get() == 0 {
@@ -1015,6 +1135,9 @@ where
             .as_mut()
             .is_some_and(|sleeper| sleeper.as_mut().poll(cx).is_ready());
         if !ready {
+            break;
+        }
+        if frame.interrupted.get() || frame.barrier.is_some_and(|barrier| barrier(cx, false)) {
             break;
         }
         *waiting = None;
@@ -1032,7 +1155,11 @@ where
         // Do not re-poll already-Pending branches for each ready hedge timer.
         let result = next.poll(false);
         match result {
-            Poll::Ready(outcome) if stops_hedge(&frame.classifier, &outcome) => {
+            Poll::Ready(outcome)
+                if matches!(outcome, Outcome::Success { .. })
+                    || (!(frame.cancellation.is_cancelled() || frame.interrupted.get())
+                        && stops_hedge(&frame.classifier, &outcome)) =>
+            {
                 drop(next);
                 inflight.clear();
                 return Poll::Ready(outcome.with_attempts(frame.attempts.get()));
@@ -1044,8 +1171,11 @@ where
         // slots retain no future, payload or branch-local deadline.
         inflight.attempts.push(next);
         if frame.cancellation.is_cancelled() {
-            inflight.clear();
-            return Poll::Ready(cancelled(frame.attempts.get()));
+            // Cancellation may have arrived inside the just-polled branch.
+            // Preserve older branches for the bounded interruption scan.
+            frame.scan_pending.set(true);
+            cx.waker().wake_by_ref();
+            return Poll::Pending;
         }
     }
     if inflight.active == 0 && *started >= hedge.max {
@@ -1069,7 +1199,7 @@ where
 }
 
 fn take_ready<T, E, C>(
-    _cx: &mut Context<'_>,
+    cx: &mut Context<'_>,
     frame: &AsyncFrame<'_, impl Sized, C, impl Sized, impl Sized, impl Sized>,
     inflight: &mut HedgeSet<'_, T, E>,
     last: &mut Option<Outcome<T, E>>,
@@ -1084,9 +1214,22 @@ where
     } else {
         crate::sync_util::lock(&queue.ready).len()
     };
-    for ordinal in 0..count {
+    let offset = if force { inflight.force_cursor } else { 0 };
+    let budget = count
+        .saturating_sub(offset)
+        .min(frame.hedge_poll_budget.get() as usize);
+    frame
+        .hedge_poll_budget
+        .set(frame.hedge_poll_budget.get() - u32::try_from(budget).expect("budget is at most 32"));
+    if count.saturating_sub(offset) > budget {
+        cx.waker().wake_by_ref();
+        if force {
+            frame.scan_pending.set(true);
+        }
+    }
+    for ordinal in 0..budget {
         let index = if force {
-            ordinal
+            offset + ordinal
         } else {
             let Some(index) = crate::sync_util::lock(&queue.ready).pop_front() else {
                 break;
@@ -1099,13 +1242,27 @@ where
         match inflight.attempts[index].poll(force) {
             Poll::Ready(outcome) => {
                 inflight.active -= 1;
-                if stops_hedge(&frame.classifier, &outcome) {
+                if !force
+                    && !matches!(outcome, Outcome::Success { .. })
+                    && (frame.interrupted.get() || frame.cancellation.is_cancelled())
+                {
+                    *last = Some(outcome);
+                    frame.scan_pending.set(true);
+                    cx.waker().wake_by_ref();
+                    return None;
+                }
+                if matches!(outcome, Outcome::Success { .. })
+                    || (!force && stops_hedge(&frame.classifier, &outcome))
+                {
                     return Some(outcome);
                 }
                 *last = Some(outcome);
             }
             Poll::Pending => {}
         }
+    }
+    if force {
+        inflight.force_cursor += budget;
     }
     None
 }
@@ -1131,44 +1288,44 @@ where
     sleep(delay)
 }
 
-async fn race<T, E, F, S>(
+async fn race<T, E, F>(
     inner: F,
-    sleeper: S,
-    checkpointed: &Cell<bool>,
+    barrier: &dyn Fn(&mut Context<'_>, bool) -> bool,
     interrupted: &Cell<bool>,
+    scan_pending: &Cell<bool>,
 ) -> Result<Outcome<T, E>, ()>
 where
     F: Future<Output = Outcome<T, E>>,
-    S: Future<Output = ()>,
 {
     let mut inner = pin!(inner);
-    let mut sleeper = pin!(sleeper);
     let mut polled = false;
     std::future::poll_fn(|cx| {
         // A checkpoint elsewhere in a hedged tree must not prevent this
         // scope's first attempt from getting its ready-success opportunity.
-        if polled && checkpointed.get() && sleeper.as_mut().poll(cx).is_ready() {
+        if polled && barrier(cx, true) {
             let _guard = Interrupt::new(interrupted);
             return Poll::Ready(match inner.as_mut().poll(cx) {
                 Poll::Ready(output @ Outcome::Success { .. }) => Ok(output),
+                Poll::Pending if scan_pending.get() => return Poll::Pending,
                 _ => Err(()),
             });
         }
         polled = true;
         if let Poll::Ready(output) = inner.as_mut().poll(cx) {
-            if matches!(
-                output,
-                Outcome::Success { .. } | Outcome::Cancelled { .. } | Outcome::TimedOut { .. }
-            ) || sleeper.as_mut().poll(cx).is_pending()
+            if matches!(output, Outcome::Success { .. } | Outcome::TimedOut { .. })
+                || !barrier(cx, true)
             {
                 return Poll::Ready(Ok(output));
             }
             return Poll::Ready(Err(()));
         }
-        if sleeper.as_mut().poll(cx).is_ready() {
+        if barrier(cx, true) {
             let _guard = Interrupt::new(interrupted);
             if let Poll::Ready(output @ Outcome::Success { .. }) = inner.as_mut().poll(cx) {
                 return Poll::Ready(Ok(output));
+            }
+            if scan_pending.get() {
+                return Poll::Pending;
             }
             return Poll::Ready(Err(()));
         }
@@ -1250,11 +1407,7 @@ fn note_transition<O: FnMut(&Event)>(
     let Some(reason) = transition else {
         return;
     };
-    let outcome = match reason {
-        Reason::BreakerClosed => OutcomeKind::Success,
-        Reason::BreakerOpen | Reason::BreakerHalfOpen => OutcomeKind::Rejected,
-        _ => OutcomeKind::Failure,
-    };
+    let outcome = OutcomeKind::Transition;
     emit(
         observer,
         Event {
@@ -1337,7 +1490,7 @@ fn split_retry<T, E, Make, C, O, R, S>(
 where
     C: for<'a> FnMut(Classified<'a, E>) -> Class,
 {
-    if handled(&frame.classifier, &outcome) {
+    if frame.observation().get().is_none() && handled(&frame.classifier, &outcome) {
         frame.last_kind.set(outcome.kind());
         Err(outcome)
     } else {
@@ -1352,7 +1505,10 @@ fn split_retry_async<T, E, Make, C, O, R, Sleep>(
 where
     C: for<'a> FnMut(Classified<'a, E>) -> Class,
 {
-    if !frame.interrupted.get() && handled(&frame.classifier, &outcome) {
+    if !frame.interrupted.get()
+        && frame.observation().get().is_none()
+        && handled(&frame.classifier, &outcome)
+    {
         frame.last_kind.set(outcome.kind());
         Err(outcome)
     } else {
@@ -1373,9 +1529,9 @@ fn apply_sync_timeout<T, E, Make, C, O, R, S>(
 where
     C: for<'a> FnMut(Classified<'a, E>) -> Class,
 {
-    let noticed = frame.observation().get();
+    let noticed = frame.observation().get() == Some(frame.scope_id);
     let outcome = prefer_caller(frame.cancellation, outcome);
-    if noticed && convertible(&outcome) && !matches!(outcome, Outcome::TimedOut { .. }) {
+    if noticed && convertible(&outcome) {
         timed_out(&frame.classifier, outcome.attempt())
     } else {
         outcome
@@ -1389,9 +1545,9 @@ fn apply_sync_timeout_async<T, E, C>(
 where
     C: for<'a> FnMut(Classified<'a, E>) -> Class,
 {
-    let noticed = frame.observation().get();
+    let noticed = frame.observation().get() == Some(frame.scope_id);
     let outcome = prefer_caller(frame.cancellation, outcome);
-    if noticed && convertible(&outcome) && !matches!(outcome, Outcome::TimedOut { .. }) {
+    if noticed && convertible(&outcome) {
         timed_out(&frame.classifier, outcome.attempt())
     } else {
         outcome
@@ -1423,8 +1579,12 @@ where
     if frame.cancellation.is_cancelled() {
         return cancelled(attempt);
     }
-    if frame.observation().get() {
-        return timed_out(&frame.classifier, attempt);
+    if frame.observation().get().is_some() {
+        // Unclassified until the effective deadline owner is reached.
+        return Outcome::TimedOut {
+            class: Class::Unhandled,
+            attempt,
+        };
     }
     let class = classify(&frame.classifier, Classified::Failure(&error));
     Outcome::Failure {
@@ -1445,8 +1605,11 @@ where
     if frame.cancellation.is_cancelled() {
         return cancelled(attempt);
     }
-    if frame.observation().get() {
-        return timed_out(&frame.classifier, attempt);
+    if frame.observation().get().is_some() {
+        return Outcome::TimedOut {
+            class: Class::Unhandled,
+            attempt,
+        };
     }
     let class = classify(&frame.classifier, Classified::Failure(&error));
     Outcome::Failure {
@@ -1462,6 +1625,7 @@ fn flag_for<'a, Make, C, O, R, S>(frame: &'a SyncFrame<'a, Make, C, O, R, S>) ->
         frame.clock,
         frame.cancellation,
         frame.observation(),
+        frame.owner,
     )
 }
 
@@ -1473,14 +1637,8 @@ fn flag_for_async<'a, Make, C, O, R, Sleep>(
         frame.clock,
         frame.cancellation,
         frame.observation(),
+        frame.owner,
     )
-}
-
-// Fail closed on an unrepresentable deadline rather than silently disabling
-// protection. This policy is identical for sync and async execution.
-fn deadline(now: Instant, inherited: Option<Instant>, limit: Duration) -> Option<Instant> {
-    let own = now.checked_add(limit)?;
-    Some(inherited.map_or(own, |parent| parent.min(own)))
 }
 
 fn absent<T, E, Make, C, O, R, S>(frame: &SyncFrame<'_, Make, C, O, R, S>) -> Outcome<T, E>

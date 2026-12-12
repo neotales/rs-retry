@@ -27,13 +27,11 @@ pub use breaker::{BreakerPermit, BreakerRejected, BreakerState, CircuitBreaker};
 pub use bulkhead::{Bulkhead, BulkheadAcquire, BulkheadAcquireError, Permit};
 pub use cancel::{CancelFlag, Cancellation};
 pub use clock::{Clock, ManualClock, SystemClock};
-#[doc(hidden)]
-pub use gcra::LocalApplyOutcome;
 pub use gcra::{
     CasRetryPolicy, GcraLimit, GcraRateLimiter, InMemoryRateLimitStore, InMemoryStoreLimits,
     ManualWallClock, Quota, RateLimitDecision, RateLimitError, RateLimitSleeper, RateLimitStore,
-    RateLimitStoreError, RollbackFailure, SequentialCause, SequentialDecision, StoreFuture,
-    SystemWallClock, TooManyAttempts, WallClock, YieldSleeper,
+    RateLimitStoreError, SequentialCause, SequentialDecision, StoreFuture, SystemWallClock,
+    TooManyAttempts, WallClock, YieldSleeper,
 };
 pub use invalid::InvalidPolicy;
 pub use limit::RateLimiter;

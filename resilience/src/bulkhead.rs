@@ -114,11 +114,16 @@ impl Bulkhead {
     }
 
     /// Acquires a slot asynchronously, without a cancellation registration.
+    /// FIFO order begins at first poll, not future construction. `Full` is
+    /// returned immediately on polling a full queue. Dropping abandons the ticket.
+    /// With zero slots and no cancellation, a queued acquisition waits indefinitely.
     pub fn acquire_async(&self) -> BulkheadAcquire<'static> {
         self.future(None)
     }
 
     /// Acquires a slot asynchronously, observing caller cancellation.
+    /// FIFO begins at first poll; a full queue returns `Full` immediately.
+    /// Dropping the future abandons its ticket and transfers any reserved slot.
     pub fn acquire_async_with<'a>(&self, cancel: &'a Cancellation) -> BulkheadAcquire<'a> {
         self.future(Some(cancel))
     }
@@ -222,6 +227,9 @@ impl Future for BulkheadAcquire<'_> {
             this.registration = WakerRegistration::default();
             return Poll::Ready(Err(BulkheadAcquireError::Cancelled));
         }
+        // RawWaker::clone is arbitrary caller code: never run it under the queue
+        // lock or after increasing queued without installing its ticket.
+        let waker = cx.waker().clone();
         let mut state = lock(&this.bulkhead.state);
         if let Some(ticket) = &this.ticket {
             if ticket.retired.load(Ordering::Acquire) {
@@ -248,7 +256,7 @@ impl Future for BulkheadAcquire<'_> {
             let replaced = if waiter.waker.will_wake(cx.waker()) {
                 None
             } else {
-                Some(std::mem::replace(&mut waiter.waker, cx.waker().clone()))
+                Some(std::mem::replace(&mut waiter.waker, waker))
             };
             drop(state);
             drop(replaced);
@@ -272,7 +280,7 @@ impl Future for BulkheadAcquire<'_> {
             state.queued += 1;
             state.waiters.push_back(Waiter {
                 ticket: Arc::clone(&ticket),
-                waker: cx.waker().clone(),
+                waker,
             });
             this.ticket = Some(ticket);
             drop(state);
@@ -346,13 +354,18 @@ mod tests {
     // Synchronizing on private queued state avoids timing-dependent sleeps when
     // proving FIFO between a blocked OS thread and explicitly polled futures.
     use super::*;
-    use std::sync::{Barrier, Weak, mpsc};
+    use std::sync::{Weak, mpsc};
 
     fn poll(future: &mut BulkheadAcquire<'_>) -> Poll<Result<Permit, BulkheadAcquireError>> {
         Pin::new(future).poll(&mut Context::from_waker(Waker::noop()))
     }
     fn queued(bulkhead: &Bulkhead, count: usize) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while lock(&bulkhead.state).queued != count {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "queue rendezvous timed out"
+            );
             std::thread::yield_now();
         }
     }
@@ -363,14 +376,17 @@ mod tests {
         let mut first = bulkhead.acquire_async();
         assert!(poll(&mut first).is_pending());
         let worker = bulkhead.clone();
-        let barrier = Arc::new(Barrier::new(2));
-        let release = barrier.clone();
+        let (release, resume) = mpsc::sync_channel(1);
         let (send, recv) = mpsc::sync_channel(0);
+        let (finished, complete) = mpsc::channel();
         let thread = std::thread::spawn(move || {
             let permit = worker.acquire(&Cancellation::new()).unwrap();
             send.send(()).unwrap();
-            release.wait();
+            resume
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
             drop(permit);
+            finished.send(()).unwrap();
         });
         queued(&bulkhead, 2);
         let mut third = bulkhead.acquire_async();
@@ -382,10 +398,14 @@ mod tests {
             panic!("FIFO front not granted");
         };
         drop(first);
-        recv.recv().unwrap();
+        recv.recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
         assert!(bulkhead.try_acquire().is_none());
         assert!(poll(&mut third).is_pending());
-        barrier.wait();
+        release.send(()).unwrap();
+        complete
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
         thread.join().unwrap();
         let Poll::Ready(Ok(third)) = poll(&mut third) else {
             panic!("sync release stranded async ticket");
@@ -401,9 +421,16 @@ mod tests {
         let cancel = Arc::new(Cancellation::new());
         let worker = bulkhead.clone();
         let token = cancel.clone();
-        let thread = std::thread::spawn(move || assert!(worker.acquire(&token).is_none()));
+        let (finished, complete) = mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            assert!(worker.acquire(&token).is_none());
+            finished.send(()).unwrap();
+        });
         queued(&bulkhead, 1);
         cancel.cancel();
+        complete
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
         thread.join().unwrap();
         assert_eq!(lock(&bulkhead.state).queued, 0);
         let mut next = bulkhead.acquire_async();

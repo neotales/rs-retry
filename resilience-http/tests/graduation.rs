@@ -51,6 +51,26 @@ fn parse(text: &str, now: SystemTime, max: Duration) -> Option<Duration> {
 }
 
 #[test]
+fn rfc850_leap_day_anniversary_clamps_to_february_28() {
+    let now = at(2024, 2, 29, 12 * 3600);
+    assert_eq!(
+        parse("Wednesday, 28-Feb-74 12:00:00 GMT", now, Duration::MAX),
+        Some(at(2074, 2, 28, 12 * 3600).duration_since(now).unwrap())
+    );
+    for text in [
+        "Wednesday, 28-Feb-74 12:00:01 GMT",
+        "Wednesday, 01-Mar-74 00:00:00 GMT",
+    ] {
+        assert_eq!(parse(text, now, Duration::MAX), Some(Duration::ZERO));
+    }
+    // Deliberately mismatched weekday, with tolerated outer ASCII whitespace.
+    assert_eq!(
+        parse("  Wed, 29 Feb 2024 12:00:01 GMT\t", now, Duration::MAX),
+        Some(Duration::from_secs(1))
+    );
+}
+
+#[test]
 fn grammar_is_exact_and_overflow_years_are_inert() {
     for text in [
         "Sun, 000006 Nov 1994 08:49:37 GMT",

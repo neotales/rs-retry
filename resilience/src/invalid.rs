@@ -13,6 +13,8 @@ pub enum InvalidPolicy {
     ZeroHedges,
     /// Hedge concurrency exceeds the resource bound of 1024.
     TooManyHedges,
+    /// Multiple hedge layers would multiply retained work.
+    NestedHedge,
     /// A zero rate-limit interval cannot refill or roll a window.
     ZeroInterval,
     /// GCRA requires at least one cell.
@@ -31,6 +33,7 @@ impl fmt::Display for InvalidPolicy {
             Self::ZeroThreshold => "circuit breaker threshold must be at least one",
             Self::ZeroHedges => "hedge count must be at least one",
             Self::TooManyHedges => "hedge count must not exceed 1024",
+            Self::NestedHedge => "nested hedge layers are not supported",
             Self::ZeroInterval => "rate limit interval must be non-zero",
             Self::ZeroGcraMax => "GCRA maximum must be at least one",
             Self::GcraResolution => "GCRA interval must be at least one nanosecond per cell",

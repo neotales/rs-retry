@@ -25,7 +25,7 @@ fn block_on<F: Future>(future: F) -> F::Output {
 
 #[test]
 fn a_wait_that_cannot_fit_is_not_started() {
-    let policy = RetryPolicy::new(2, Delay::Fixed(Duration::from_secs(60)))
+    let policy = RetryPolicy::new(2, Delay::fixed(Duration::from_secs(60)))
         .unwrap()
         .with_budget(Duration::from_secs(1));
     let result = policy.run_with_sleeper(
@@ -35,7 +35,7 @@ fn a_wait_that_cannot_fit_is_not_started() {
         |_| panic!("wait exceeds remaining budget"),
     );
     assert_eq!(result, Err(7));
-    let exact = RetryPolicy::new(2, Delay::Fixed(Duration::from_secs(1)))
+    let exact = RetryPolicy::new(2, Delay::fixed(Duration::from_secs(1)))
         .unwrap()
         .with_budget(Duration::from_secs(1));
     assert_eq!(
@@ -61,17 +61,14 @@ fn a_wait_that_cannot_fit_is_not_started() {
 #[test]
 fn capped_schedules_validate_and_allow_zero() {
     for build in [
-        (|base, max| Delay::Exponential { base, max }) as fn(Duration, Duration) -> Delay,
-        |base, max| Delay::JitteredExponential { base, max },
-        |base, max| Delay::FullJitter { base, max },
+        Delay::exponential as fn(Duration, Duration) -> Delay,
+        Delay::decorrelated_jitter,
+        Delay::full_jitter,
     ] {
-        assert_eq!(
+        assert!(matches!(
             RetryPolicy::new(3, build(ms(2), ms(1))),
-            Err(RetryPolicyError::MaxBelowBase {
-                base: ms(2),
-                max: ms(1)
-            })
-        );
+            Err(RetryPolicyError::MaxBelowBase { .. })
+        ));
         for max in [Duration::ZERO, ms(1)] {
             let mut sequence = policy(build(Duration::ZERO, max)).delays();
             assert_eq!(sequence.next_delay(|| u64::MAX), Duration::ZERO);
@@ -88,7 +85,7 @@ fn large_jitter_preserves_floor_and_endpoints() {
     // Larger than u64::MAX nanoseconds (approximately 585 years).
     let base = Duration::from_mins(500_000_000);
     let max = base * 4;
-    let p = policy(Delay::JitteredExponential { base, max });
+    let p = policy(Delay::decorrelated_jitter(base, max));
     let mut low = p.delays();
     assert_eq!(low.next_delay(|| 0), base);
     let mut high = p.delays();
@@ -100,39 +97,24 @@ fn large_jitter_preserves_floor_and_endpoints() {
         let delay = high.next_delay(|| draw);
         assert!((base..=max).contains(&delay));
     }
-    let mut sequence = policy(Delay::JitteredExponential {
-        base: Duration::MAX,
-        max: Duration::MAX,
-    })
-    .delays();
+    let mut sequence = policy(Delay::decorrelated_jitter(Duration::MAX, Duration::MAX)).delays();
     assert_eq!(sequence.next_delay(|| u64::MAX), Duration::MAX);
 }
 
 #[test]
 fn full_jitter_ceiling_is_independent_of_previous_draw() {
-    let p = policy(Delay::FullJitter {
-        base: ms(10),
-        max: ms(35),
-    });
+    let p = policy(Delay::full_jitter(ms(10), ms(35)));
     let mut sequence = p.delays();
     assert_eq!(sequence.next_delay(|| 0), Duration::ZERO);
     assert_eq!(sequence.next_delay(|| u64::MAX), ms(20));
     assert_eq!(sequence.next_delay(|| u64::MAX), ms(35));
-    let mut large = policy(Delay::FullJitter {
-        base: Duration::MAX,
-        max: Duration::MAX,
-    })
-    .delays();
+    let mut large = policy(Delay::full_jitter(Duration::MAX, Duration::MAX)).delays();
     assert_eq!(large.next_delay(|| u64::MAX), Duration::MAX);
     let middle = large.next_delay(|| u64::MAX / 2);
     assert!(middle > Duration::from_secs(u64::MAX / 3));
     assert!(middle < Duration::MAX / 2);
     assert_eq!(sequence.next_delay(|| u64::MAX), ms(35));
-    let mut exponential = policy(Delay::Exponential {
-        base: ms(10),
-        max: ms(35),
-    })
-    .delays();
+    let mut exponential = policy(Delay::exponential(ms(10), ms(35))).delays();
     for expected in [10, 20, 35, 35] {
         assert_eq!(
             exponential.next_delay(|| panic!("no randomness")),
@@ -143,10 +125,10 @@ fn full_jitter_ceiling_is_independent_of_previous_draw() {
 
 #[test]
 fn tiny_jitter_ranges_use_both_halves_of_the_draw_space() {
-    let p = policy(Delay::FullJitter {
-        base: Duration::from_nanos(1),
-        max: Duration::from_nanos(1),
-    });
+    let p = policy(Delay::full_jitter(
+        Duration::from_nanos(1),
+        Duration::from_nanos(1),
+    ));
     let mut sequence = p.delays();
     for draw in [0, u64::MAX / 2] {
         assert_eq!(sequence.next_delay(|| draw), Duration::ZERO);
@@ -158,10 +140,7 @@ fn tiny_jitter_ranges_use_both_halves_of_the_draw_space() {
 
 #[test]
 fn named_options_decisions_and_reports_have_sync_async_parity() {
-    let p = policy(Delay::Exponential {
-        base: ms(10),
-        max: ms(100),
-    });
+    let p = policy(Delay::exponential(ms(10), ms(100)));
     let waits = RefCell::new(Vec::new());
     let seen = RefCell::new(Vec::new());
     let count = Cell::new(0);
@@ -218,7 +197,7 @@ fn named_options_decisions_and_reports_have_sync_async_parity() {
 
 #[test]
 fn stop_cap_budget_and_short_entry_point() {
-    let p = policy(Delay::Fixed(Duration::ZERO));
+    let p = policy(Delay::fixed(Duration::ZERO));
     let stopped = p.run_report(
         || Err::<(), _>("intact"),
         |_, _, _| RetryDecision::Stop,
@@ -262,7 +241,7 @@ fn stop_cap_budget_and_short_entry_point() {
 #[test]
 fn reports_do_not_require_payload_traits() {
     struct Payload;
-    let report = policy(Delay::Fixed(Duration::ZERO)).run_report(
+    let report = policy(Delay::fixed(Duration::ZERO)).run_report(
         || Ok::<_, Payload>(Payload),
         |_, _, _| RetryDecision::Stop,
         RetryOptions::default(),

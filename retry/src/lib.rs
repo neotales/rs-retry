@@ -19,6 +19,7 @@ pub enum Delay {
     /// Wait the same duration before every retry.
     Fixed(Duration),
     /// Start at `base` and double the wait after every retry, up to `max`.
+    #[non_exhaustive]
     Exponential {
         /// The wait before the first retry.
         base: Duration,
@@ -30,13 +31,16 @@ pub enum Delay {
     /// The upper bound grows with the previous wait, which spreads retries from
     /// concurrent callers over time instead of synchronising them into a herd.
     /// The first wait is drawn from `base..=base * 3`.
+    #[non_exhaustive]
     JitteredExponential {
         /// The floor of the first wait and of every later wait.
         base: Duration,
         /// The longest wait the policy will ask for.
         max: Duration,
     },
-    /// Uniform jitter from zero through the capped exponential ceiling.
+    /// Approximately uniform jitter from zero through the capped exponential ceiling.
+    /// One-draw scaling cannot reach every point in ranges wider than 64 bits.
+    #[non_exhaustive]
     FullJitter {
         /// The first ceiling.
         base: Duration,
@@ -46,15 +50,38 @@ pub enum Delay {
 }
 
 impl Delay {
+    /// A constant wait.
+    #[must_use]
+    pub const fn fixed(wait: Duration) -> Self {
+        Self::Fixed(wait)
+    }
+    /// Doubling waits capped at `max`.
+    #[must_use]
+    pub const fn exponential(base: Duration, max: Duration) -> Self {
+        Self::Exponential { base, max }
+    }
+    /// Decorrelated jitter, using one caller-provided random draw per wait.
+    /// Scaling is approximate: ranges wider than 64 bits have unreachable points.
+    /// Supply entropy in production; deterministic draws synchronize callers.
+    #[must_use]
+    pub const fn decorrelated_jitter(base: Duration, max: Duration) -> Self {
+        Self::JitteredExponential { base, max }
+    }
+    /// Jitter from zero through the capped exponential ceiling, with the same
+    /// one-draw approximate scaling as [`Self::decorrelated_jitter`].
+    #[must_use]
+    pub const fn full_jitter(base: Duration, max: Duration) -> Self {
+        Self::FullJitter { base, max }
+    }
     /// Computes the next wait from the previous one and the caller's random source.
     fn wait(self, previous: Option<Duration>, random: &mut impl FnMut() -> u64) -> Duration {
         match self {
             Self::Fixed(wait) => wait,
-            Self::Exponential { base, max } => {
+            Self::Exponential { base, max, .. } => {
                 let wait = previous.map_or(base, |last| last.saturating_mul(2));
                 wait.min(max)
             }
-            Self::JitteredExponential { base, max } => {
+            Self::JitteredExponential { base, max, .. } => {
                 let ceiling =
                     previous.map_or(base.saturating_mul(3), |last| last.saturating_mul(3));
                 between(base, ceiling, random).min(max)
@@ -103,11 +130,16 @@ fn observe(on_retry: &mut impl FnMut(u32, Duration), attempt: u32, wait: Duratio
     let _ = panic::catch_unwind(AssertUnwindSafe(|| on_retry(attempt, wait)));
 }
 
+fn default_random() -> u64 {
+    use std::hash::BuildHasher;
+    std::collections::hash_map::RandomState::new().hash_one(())
+}
+
 /// An immutable retry policy: an attempt cap, a delay shape, and an optional
 /// elapsed budget.
 ///
 /// The policy holds no state, no clock and no random source, so it is `Copy` and
-/// cheap to clone. [`RetryPolicy::run_simple`] supplies deterministic defaults;
+/// cheap to clone. [`RetryPolicy::run_simple`] supplies randomized jitter;
 /// injected runners take the operation, decisions, and effects per call.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[must_use]
@@ -128,7 +160,7 @@ pub struct DelaySequence {
 impl DelaySequence {
     /// Computes the next delay, consulting the source only for jitter.
     pub fn next_delay(&mut self, mut random: impl FnMut() -> u64) -> Duration {
-        if let Delay::FullJitter { base, max } = self.delay {
+        if let Delay::FullJitter { base, max, .. } = self.delay {
             let ceiling = self
                 .previous
                 .map_or(base, |last| last.saturating_mul(2))
@@ -167,10 +199,11 @@ pub struct RetryReport<T> {
     pub attempts: u32,
 }
 
-/// Per-call effects. Defaults to thread sleeping, no observer, and a zero draw.
+/// Per-call effects. Defaults to thread sleeping, no observer, and randomized draws.
 ///
-/// The default random source is deterministic, intended for fixed/exponential
-/// schedules. Supply a uniform source with [`Self::with_random`] for jitter.
+/// The default uses the standard library's randomly seeded hasher (not a
+/// cryptographic promise). Inject draws with [`Self::with_random`] for reproducible
+/// tests or a stronger randomness contract.
 #[derive(Clone, Debug)]
 #[must_use]
 pub struct RetryOptions<R = fn() -> u64, S = fn(Duration), O = fn(u32, Duration)> {
@@ -182,7 +215,7 @@ pub struct RetryOptions<R = fn() -> u64, S = fn(Duration), O = fn(u32, Duration)
 impl Default for RetryOptions {
     fn default() -> Self {
         Self {
-            random: || 0,
+            random: default_random,
             sleep: thread::sleep,
             observer: |_, _| {},
         }
@@ -208,7 +241,8 @@ impl<R, S, O> RetryOptions<R, S, O> {
         }
     }
 
-    /// Replaces the retry observer.
+    /// Replaces the retry observer. An event means a wait was scheduled, not that
+    /// the next attempt started. Panic hooks still run for caught unwinding panics.
     pub fn with_observer<N>(self, observer: N) -> RetryOptions<R, S, N> {
         RetryOptions {
             random: self.random,
@@ -294,6 +328,7 @@ pub enum RetryPolicyError {
     /// An execution must allow its initial attempt.
     ZeroAttempts,
     /// A capped schedule cannot have a maximum below its base.
+    #[non_exhaustive]
     MaxBelowBase {
         /// Configured base.
         base: Duration,
@@ -327,9 +362,9 @@ impl RetryPolicy {
             return Err(RetryPolicyError::ZeroAttempts);
         }
         match delay {
-            Delay::Exponential { base, max }
-            | Delay::JitteredExponential { base, max }
-            | Delay::FullJitter { base, max }
+            Delay::Exponential { base, max, .. }
+            | Delay::JitteredExponential { base, max, .. }
+            | Delay::FullJitter { base, max, .. }
                 if max < base =>
             {
                 return Err(RetryPolicyError::MaxBelowBase { base, max });
@@ -353,8 +388,8 @@ impl RetryPolicy {
 
     /// Short synchronous entry point with thread sleeping and no observer.
     ///
-    /// Uses the lowest jitter draw deterministically. For randomized jitter,
-    /// use the injected runners instead.
+    /// Uses randomized, non-cryptographic jitter. Inject a source for deterministic
+    /// tests or stronger entropy requirements.
     ///
     /// # Errors
     /// Returns the operation's final error unchanged.
@@ -363,7 +398,7 @@ impl RetryPolicy {
         operation: impl FnMut() -> Result<T, E>,
         retry_if: impl FnMut(&E) -> bool,
     ) -> Result<T, E> {
-        self.run(operation, retry_if, || 0)
+        self.run(operation, retry_if, default_random)
     }
 
     /// Runs with named effects and reports the final outcome and attempt count.
@@ -486,7 +521,7 @@ impl RetryPolicy {
 
     /// Sets an elapsed-time budget, measured from the start of a run.
     ///
-    /// The budget is wall-clock time read from [`std::time::Instant`], so it does
+    /// The budget is monotonic elapsed time read from [`std::time::Instant`], so it does
     /// not depend on the sleeper. A sleeper that returns without waiting still
     /// spends real time, and one that waits longer than asked spends that longer
     /// time too. The first attempt always starts, even when the budget is zero;
@@ -796,17 +831,17 @@ mod tests {
     #[test]
     fn zero_attempts_is_rejected_by_the_constructor() {
         assert_eq!(
-            RetryPolicy::new(0, Delay::Fixed(ONE_MS)),
+            RetryPolicy::new(0, Delay::fixed(ONE_MS)),
             Err(RetryPolicyError::ZeroAttempts)
         );
-        assert!(RetryPolicy::new(1, Delay::Fixed(ONE_MS)).is_ok());
+        assert!(RetryPolicy::new(1, Delay::fixed(ONE_MS)).is_ok());
     }
 
     #[test]
     fn a_first_try_success_does_not_sleep() {
         let attempts = Cell::new(0_u32);
         let waits = RefCell::new(Vec::new());
-        let result: Result<&str, &str> = policy(3, Delay::Fixed(ONE_MS)).run_with_sleeper(
+        let result: Result<&str, &str> = policy(3, Delay::fixed(ONE_MS)).run_with_sleeper(
             || {
                 attempts.set(attempts.get() + 1);
                 Ok("done")
@@ -824,7 +859,7 @@ mod tests {
     fn a_retry_then_success_sleeps_the_expected_delays() {
         let attempts = Cell::new(0_u32);
         let waits = RefCell::new(Vec::new());
-        let result: Result<&str, AttemptError> = policy(3, Delay::Fixed(Duration::from_millis(10)))
+        let result: Result<&str, AttemptError> = policy(3, Delay::fixed(Duration::from_millis(10)))
             .run_with_sleeper(
                 || {
                     attempts.set(attempts.get() + 1);
@@ -851,10 +886,7 @@ mod tests {
         let observations = RefCell::new(Vec::new());
         let result: Result<&str, AttemptError> = policy(
             4,
-            Delay::Exponential {
-                base: Duration::from_millis(10),
-                max: Duration::from_millis(100),
-            },
+            Delay::exponential(Duration::from_millis(10), Duration::from_millis(100)),
         )
         .run_with_sleeper_and_observer(
             || {
@@ -893,7 +925,7 @@ mod tests {
     fn a_panicking_observer_does_not_change_the_result() {
         let attempts = Cell::new(0_u32);
         let waits = RefCell::new(Vec::new());
-        let result: Result<&str, AttemptError> = policy(3, Delay::Fixed(ONE_MS))
+        let result: Result<&str, AttemptError> = policy(3, Delay::fixed(ONE_MS))
             .run_with_sleeper_and_observer(
                 || {
                     attempts.set(attempts.get() + 1);
@@ -918,7 +950,7 @@ mod tests {
     fn a_refused_error_does_not_sleep() {
         let attempts = Cell::new(0_u32);
         let waits = RefCell::new(Vec::new());
-        let result: Result<(), &str> = policy(5, Delay::Fixed(ONE_MS)).run_with_sleeper(
+        let result: Result<(), &str> = policy(5, Delay::fixed(ONE_MS)).run_with_sleeper(
             || {
                 attempts.set(attempts.get() + 1);
                 Err("refused")
@@ -936,7 +968,7 @@ mod tests {
     fn the_attempt_cap_returns_the_last_error_unchanged() {
         let attempts = Cell::new(0_u32);
         let waits = RefCell::new(Vec::new());
-        let result = policy(3, Delay::Fixed(ONE_MS)).run_with_sleeper(
+        let result = policy(3, Delay::fixed(ONE_MS)).run_with_sleeper(
             || {
                 attempts.set(attempts.get() + 1);
                 Err::<(), _>(AttemptError(attempts.get()))
@@ -954,7 +986,7 @@ mod tests {
     fn an_exhausted_budget_refuses_another_attempt() {
         let attempts = Cell::new(0_u32);
         let waits = RefCell::new(Vec::new());
-        let result = policy(5, Delay::Fixed(ONE_MS))
+        let result = policy(5, Delay::fixed(ONE_MS))
             .with_budget(Duration::ZERO)
             .run_with_sleeper(
                 || {
@@ -976,10 +1008,7 @@ mod tests {
         let waits = RefCell::new(Vec::new());
         let result = policy(
             6,
-            Delay::Exponential {
-                base: Duration::from_millis(10),
-                max: Duration::from_millis(50),
-            },
+            Delay::exponential(Duration::from_millis(10), Duration::from_millis(50)),
         )
         .run_with_sleeper(
             || {
@@ -1010,10 +1039,7 @@ mod tests {
         let zero_waits = RefCell::new(Vec::new());
         let result = policy(
             3,
-            Delay::JitteredExponential {
-                base: Duration::from_millis(10),
-                max: Duration::from_millis(100),
-            },
+            Delay::decorrelated_jitter(Duration::from_millis(10), Duration::from_millis(100)),
         )
         .run_with_sleeper(
             || Err::<(), _>(AttemptError(1)),
@@ -1031,14 +1057,7 @@ mod tests {
         // Any draw is clamped to the cap.
         let cap = Duration::from_secs(1);
         let capped_waits = RefCell::new(Vec::new());
-        let _ = policy(
-            3,
-            Delay::JitteredExponential {
-                base: cap,
-                max: cap,
-            },
-        )
-        .run_with_sleeper(
+        let _ = policy(3, Delay::decorrelated_jitter(cap, cap)).run_with_sleeper(
             || Err::<(), _>(AttemptError(1)),
             |_| true,
             || u64::MAX,
@@ -1051,7 +1070,7 @@ mod tests {
     fn async_retries_once_with_an_immediate_sleeper() {
         let attempts = Cell::new(0_u32);
         let waits = RefCell::new(Vec::new());
-        let result = block_on(policy(3, Delay::Fixed(ONE_MS)).run_async(
+        let result = block_on(policy(3, Delay::fixed(ONE_MS)).run_async(
             || {
                 attempts.set(attempts.get() + 1);
                 let attempt = attempts.get();

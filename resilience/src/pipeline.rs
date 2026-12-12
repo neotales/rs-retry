@@ -239,8 +239,9 @@ impl<T, E> Policy<T, E> {
     /// The crate does not spawn threads. Losers are dropped when the first success
     /// wins.
     /// Launch work is bounded across the whole pipeline to 32 hedge branches per
-    /// executor poll, including nested hedge policies. Each scope permits at most
-    /// 1024 branches.
+    /// executor poll. Nested hedge layers are refused at pipeline construction;
+    /// at most 1024 branches can be retained. Rejections stop the race; only
+    /// handled failures/timeouts permit further branches.
     ///
     /// # Errors
     ///
@@ -260,6 +261,10 @@ impl<T, E> Policy<T, E> {
     }
 
     /// On a handled failure, calls `factory` once.
+    /// A handled admission rejection may be replaced with zero leaf starts.
+    /// Ordering matters: inside retry this sees each attempt; outside retry it
+    /// sees only final exhaustion. An ancestor's observed deadline is not handled
+    /// until it reaches its owning timeout.
     ///
     /// A successful factory result becomes success. A factory error stays a
     /// failure and is not passed through this fallback again. Unwinding observer
@@ -318,6 +323,15 @@ impl<T, E> Pipeline<T, E> {
         self.execute_sync_with(&Exec::default(), operation, classifier)
     }
 
+    /// Default-options synchronous counterpart of [`Self::execute_async_default`].
+    pub fn execute_sync_default(
+        &self,
+        operation: impl FnMut(&CancelFlag<'_>) -> Result<T, E>,
+        classifier: impl FnMut(Classified<'_, E>) -> Class,
+    ) -> Outcome<T, E> {
+        self.execute_sync(operation, classifier)
+    }
+
     /// Runs with execution options and production sync defaults.
     pub fn execute_sync_with(
         &self,
@@ -373,10 +387,33 @@ impl<T, E> Pipeline<T, E> {
     }
 
     /// Builds a pipeline. An empty list runs the operation once.
+    ///
+    /// # Panics
+    /// Panics with [`InvalidPolicy::NestedHedge`] for multiple hedge layers.
+    /// Use [`Self::try_new`] to handle invalid composition without unwinding.
     pub fn new(policies: impl IntoIterator<Item = Policy<T, E>>) -> Self {
-        Self {
-            policies: policies.into_iter().collect(),
+        match Self::try_new(policies) {
+            Ok(pipeline) => pipeline,
+            Err(error) => std::panic::panic_any(error),
         }
+    }
+    /// Builds a validated pipeline without panicking.
+    ///
+    /// # Errors
+    /// Returns [`InvalidPolicy::NestedHedge`] if more than one hedge layer exists.
+    pub fn try_new(
+        policies: impl IntoIterator<Item = Policy<T, E>>,
+    ) -> Result<Self, InvalidPolicy> {
+        let policies: Vec<_> = policies.into_iter().collect();
+        if policies
+            .iter()
+            .filter(|policy| matches!(policy, Policy::Hedge(_)))
+            .count()
+            > 1
+        {
+            return Err(InvalidPolicy::NestedHedge);
+        }
+        Ok(Self { policies })
     }
 
     /// Reports whether hedging or fallback could bypass a single delivery result.
@@ -418,6 +455,9 @@ impl<T, E> Pipeline<T, E> {
     }
 
     /// Runs `operation` through the policies without blocking a thread.
+    /// Returns a local, non-`Send` future. On interruption, already-started ready
+    /// success wins, then caller cancellation, then timeout. No new work starts
+    /// across a ready inherited timer barrier. Losers drop before final telemetry.
     ///
     /// `operation` is called once per attempt and must return a future the caller
     /// built. Hedging races those futures and drops the losers. It does not spawn

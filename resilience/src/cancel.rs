@@ -407,7 +407,8 @@ pub struct CancelFlag<'a> {
     deadline: Option<Instant>,
     clock: &'a dyn Clock,
     caller: &'a Cancellation,
-    observed: &'a Cell<bool>,
+    observed: &'a Cell<Option<u64>>,
+    owner_id: u64,
 }
 
 impl fmt::Debug for CancelFlag<'_> {
@@ -425,13 +426,15 @@ impl<'a> CancelFlag<'a> {
         deadline: Option<Instant>,
         clock: &'a dyn Clock,
         caller: &'a Cancellation,
-        observed: &'a Cell<bool>,
+        observed: &'a Cell<Option<u64>>,
+        owner_id: u64,
     ) -> Self {
         Self {
             deadline,
             clock,
             caller,
             observed,
+            owner_id,
         }
     }
 
@@ -462,7 +465,7 @@ impl<'a> CancelFlag<'a> {
             .deadline
             .is_some_and(|deadline| self.clock.now() >= deadline);
         if expired {
-            self.observed.set(true);
+            self.observed.set(Some(self.owner_id));
         }
         expired
     }

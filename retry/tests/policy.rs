@@ -17,7 +17,7 @@ const ONE_MS: Duration = Duration::from_millis(1);
 fn fixed_delays_repeat_until_success() {
     let attempts = Cell::new(0_u32);
     let waits = RefCell::new(Vec::new());
-    let result: Result<&str, u32> = RetryPolicy::new(3, Delay::Fixed(Duration::from_millis(10)))
+    let result: Result<&str, u32> = RetryPolicy::new(3, Delay::fixed(Duration::from_millis(10)))
         .expect("three attempts")
         .run_with_sleeper(
             || {
@@ -42,7 +42,7 @@ fn fixed_delays_repeat_until_success() {
 #[test]
 fn a_zero_attempt_policy_is_rejected() {
     assert_eq!(
-        RetryPolicy::new(0, Delay::Fixed(ONE_MS)),
+        RetryPolicy::new(0, Delay::fixed(ONE_MS)),
         Err(RetryPolicyError::ZeroAttempts)
     );
 }
@@ -51,7 +51,7 @@ fn a_zero_attempt_policy_is_rejected() {
 fn the_attempt_cap_returns_the_last_error() {
     let attempts = Cell::new(0_u32);
     let waits = RefCell::new(Vec::new());
-    let result = RetryPolicy::new(2, Delay::Fixed(ONE_MS))
+    let result = RetryPolicy::new(2, Delay::fixed(ONE_MS))
         .expect("two attempts")
         .run_with_sleeper(
             || {
@@ -70,7 +70,7 @@ fn the_attempt_cap_returns_the_last_error() {
 #[test]
 fn an_exhausted_budget_still_runs_the_first_attempt() {
     let attempts = Cell::new(0_u32);
-    let result = RetryPolicy::new(5, Delay::Fixed(ONE_MS))
+    let result = RetryPolicy::new(5, Delay::fixed(ONE_MS))
         .expect("five attempts")
         .with_budget(Duration::ZERO)
         .run_with_sleeper(
@@ -92,7 +92,7 @@ fn async_retry_awaits_the_caller_sleeper() {
     let attempts = Cell::new(0_u32);
     let waits = RefCell::new(Vec::new());
     let result = block_on(
-        RetryPolicy::new(3, Delay::Fixed(ONE_MS))
+        RetryPolicy::new(3, Delay::fixed(ONE_MS))
             .expect("three attempts")
             .run_async(
                 || {

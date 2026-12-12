@@ -56,7 +56,7 @@ fn cancellation_wakes_pending_local_leaf() {
 fn total_timer_stops_ready_retry_loop_before_second_start() {
     let pipeline = Pipeline::<(), ()>::new([
         Policy::timeout(Duration::from_secs(1)),
-        Policy::retry(RetryPolicy::new(10_000, Delay::Fixed(Duration::ZERO)).unwrap()),
+        Policy::retry(RetryPolicy::new(10_000, Delay::fixed(Duration::ZERO)).unwrap()),
     ]);
     let exec = Exec::new().idempotent();
     let calls = Cell::new(0);
@@ -115,7 +115,7 @@ fn handled_failure_keeps_pending_hedge_schedule() {
 }
 
 fn retry(cap: u32) -> Policy<(), ()> {
-    Policy::retry(RetryPolicy::new(cap, Delay::Fixed(Duration::ZERO)).unwrap())
+    Policy::retry(RetryPolicy::new(cap, Delay::fixed(Duration::ZERO)).unwrap())
 }
 
 fn drive<F: Future>(future: F) -> F::Output {
@@ -177,6 +177,7 @@ fn cancellation_interrupts_backoff_hedge_delay_and_queued_bulkhead() {
         let exec = Exec::new().idempotent().cancellation(&cancel);
         let drops = Rc::new(Cell::new(0));
         let calls = Cell::new(0);
+        let terminal_drops = Cell::new(None);
         let signal = Arc::new(Signal(AtomicBool::new(false)));
         let waker = Waker::from(signal.clone());
         let mut cx = Context::from_waker(&waker);
@@ -188,7 +189,7 @@ fn cancellation_interrupts_backoff_hedge_delay_and_queued_bulkhead() {
             &exec,
             |_| Class::Handled,
             |event| if event.reason == Reason::CallerCancelled && mode != 2 {
-                assert_eq!(drops.get(), 1, "timer dropped before terminal event");
+                terminal_drops.set(Some(drops.get()));
             },
             || 0,
             |_| {
@@ -207,6 +208,9 @@ fn cancellation_interrupts_backoff_hedge_delay_and_queued_bulkhead() {
             Poll::Ready(Outcome::Cancelled { .. })
         ));
         assert_eq!(calls.get(), u32::from(mode != 2));
+        if mode != 2 {
+            assert_eq!(terminal_drops.get(), Some(1));
+        }
     }
 }
 
@@ -303,6 +307,7 @@ fn ready_success_beats_cancel_and_timer_but_cancel_beats_timeout_on_error() {
         let timer = Gate::default();
         let drops = Rc::new(Cell::new(0));
         let pipeline = Pipeline::<u32, ()>::new([Policy::timeout(Duration::from_secs(1))]);
+        let terminal_drops = Cell::new(None);
         let mut run = pin!(pipeline.execute_async(
             |_| {
                 let guard = Dropped(drops.clone());
@@ -315,7 +320,7 @@ fn ready_success_beats_cancel_and_timer_but_cancel_beats_timeout_on_error() {
             },
             &exec,
             |_| Class::Handled,
-            |_| assert_eq!(drops.get(), 1),
+            |_| terminal_drops.set(Some(drops.get())),
             || 0,
             |_| timer.wait(),
         ));
@@ -336,6 +341,7 @@ fn ready_success_beats_cancel_and_timer_but_cancel_beats_timeout_on_error() {
             }
         );
         assert_eq!(outcome.attempts(), 1);
+        assert_eq!(terminal_drops.get(), Some(1));
     }
 }
 
@@ -506,6 +512,7 @@ fn hedge_original_winner_reports_total_starts_and_drops_loser_before_event() {
     let starts = Cell::new(0);
     let drops = Rc::new(Cell::new(0));
     let events = RefCell::new(Vec::new());
+    let terminal_drops = Cell::new(None);
     let mut run = pin!(pipeline.execute_async(
         |_| {
             starts.set(starts.get() + 1);
@@ -526,7 +533,7 @@ fn hedge_original_winner_reports_total_starts_and_drops_loser_before_event() {
         |_| Class::Handled,
         |event| {
             if event.reason == Reason::Completed {
-                assert_eq!(drops.get(), 2);
+                terminal_drops.set(Some(drops.get()));
             }
             events.borrow_mut().push(*event);
         },
@@ -542,6 +549,7 @@ fn hedge_original_winner_reports_total_starts_and_drops_loser_before_event() {
     };
     assert!(matches!(outcome, Outcome::Success { .. }));
     assert_eq!(outcome.attempts(), 2);
+    assert_eq!(terminal_drops.get(), Some(2));
     assert_eq!(
         events
             .borrow()
@@ -668,17 +676,25 @@ fn fallback_shared_fn_is_concurrent_and_reentrant_without_a_driver_lock() {
         Ok(())
     })]);
     slot.set(pipeline.clone()).unwrap();
+    let (finished, complete) = std::sync::mpsc::channel();
     let threads: Vec<_> = (0..4)
         .map(|_| {
             let pipeline = pipeline.clone();
+            let finished = finished.clone();
             std::thread::spawn(move || {
                 assert!(matches!(
                     pipeline.execute_sync(|_| Err(()), |_| Class::Handled),
                     Outcome::Success { .. }
                 ));
+                finished.send(()).unwrap();
             })
         })
         .collect();
+    for _ in 0..threads.len() {
+        complete
+            .recv_timeout(Duration::from_secs(5))
+            .expect("fallback worker stalled");
+    }
     for thread in threads {
         thread.join().unwrap();
     }
@@ -754,7 +770,7 @@ fn composed_primitives_and_retry_future_are_send() {
         let permit = breaker.try_admit().unwrap();
         let _slot = bulkhead.acquire_async().await.unwrap();
         let result = execute_idempotent_retry(
-            RetryPolicy::new(2, Delay::Fixed(Duration::ZERO)).unwrap(),
+            RetryPolicy::new(2, Delay::fixed(Duration::ZERO)).unwrap(),
             &cancel,
             pending(),
             || ready(Ok::<_, ()>(42)),
@@ -1107,35 +1123,15 @@ fn one_hedge_cannot_clear_another_branch_retry_checkpoint() {
 }
 
 #[test]
-fn nested_hedges_share_the_per_poll_launch_budget() {
-    let pipeline =
-        Pipeline::<(), ()>::new((0..5).map(|_| Policy::hedge(4, Duration::ZERO).unwrap()));
-    let starts = Cell::new(0);
-    let exec = Exec::new().idempotent();
-    let signal = Arc::new(Signal(AtomicBool::new(false)));
-    let waker = Waker::from(signal.clone());
-    let mut run = pin!(pipeline.execute_async(
-        |_| {
-            starts.set(starts.get() + 1);
-            pending()
-        },
-        &exec,
-        |_| Class::Handled,
-        |_| {},
-        || 0,
-        |_| ready(()),
+fn nested_hedges_are_rejected_before_execution() {
+    let invalid = || (0..5).map(|_| Policy::hedge(4, Duration::ZERO).unwrap());
+    assert!(matches!(
+        Pipeline::<(), ()>::try_new(invalid()),
+        Err(neotales_resilience::InvalidPolicy::NestedHedge)
     ));
-    assert!(
-        run.as_mut()
-            .poll(&mut Context::from_waker(&waker))
-            .is_pending()
-    );
-    assert!(
-        starts.get() <= 32,
-        "nested hedging multiplied the tick budget"
-    );
-    assert!(
-        signal.0.load(Ordering::SeqCst),
-        "budget exhaustion must yield and self-wake"
+    let error = std::panic::catch_unwind(|| Pipeline::<(), ()>::new(invalid())).unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<neotales_resilience::InvalidPolicy>(),
+        Some(&neotales_resilience::InvalidPolicy::NestedHedge)
     );
 }

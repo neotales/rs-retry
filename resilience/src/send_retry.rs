@@ -11,7 +11,7 @@ use std::{
 use crate::{Cancellation, RetryPolicy};
 
 /// Result of the retry-only execution, with the number of attempts started.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 #[must_use]
 pub enum RetryOutcome<T, E> {
@@ -112,7 +112,7 @@ mod tests {
     }
 
     fn policy() -> RetryPolicy {
-        RetryPolicy::new(2, Delay::Fixed(Duration::from_secs(1))).unwrap()
+        RetryPolicy::new(2, Delay::fixed(Duration::from_secs(1))).unwrap()
     }
 
     fn assert_send<T: Send>(_: &T) {}
@@ -322,7 +322,7 @@ mod tests {
         let cancel = Cancellation::new();
         let attempts = AtomicU32::new(0);
         let mut work = pin!(execute_idempotent_retry(
-            RetryPolicy::new(10, Delay::Fixed(Duration::ZERO)).unwrap(),
+            RetryPolicy::new(10, Delay::fixed(Duration::ZERO)).unwrap(),
             &cancel,
             pending(),
             || {
@@ -376,7 +376,7 @@ mod tests {
         let cancel = Cancellation::new();
         let calls = AtomicU32::new(0);
         let mut work = pin!(execute_idempotent_retry(
-            RetryPolicy::new(10_000, Delay::Fixed(Duration::ZERO)).unwrap(),
+            RetryPolicy::new(10_000, Delay::fixed(Duration::ZERO)).unwrap(),
             &cancel,
             pending(),
             || {
@@ -606,10 +606,7 @@ mod tests {
     fn retry_delays_match_existing_async_engine() {
         let policy = RetryPolicy::new(
             4,
-            Delay::Exponential {
-                base: Duration::from_millis(2),
-                max: Duration::from_millis(5),
-            },
+            Delay::exponential(Duration::from_millis(2), Duration::from_millis(5)),
         )
         .unwrap();
         let local_delays = std::cell::RefCell::new(Vec::new());
@@ -679,7 +676,7 @@ mod tests {
 /// use std::{future::{Future, pending, ready}, pin::pin, task::{Context, Poll, Waker}, time::Duration};
 /// use neotales_resilience::{Cancellation, Delay, RetryPolicy, RetryOutcome, execute_idempotent_retry};
 /// let cancel = Cancellation::new();
-/// let policy = RetryPolicy::new(2, Delay::Fixed(Duration::ZERO)).unwrap();
+/// let policy = RetryPolicy::new(2, Delay::fixed(Duration::ZERO)).unwrap();
 /// let mut future = pin!(execute_idempotent_retry(
 ///     policy, &cancel, pending(), || ready(Ok::<_, ()>(42)),
 ///     |()| false, || 0, |_| ready(()),

@@ -29,6 +29,10 @@ pub const fn retry_status(status: StatusCode) -> bool {
 /// HTTP-date tokens and spacing are case-sensitive and exact. Leap seconds
 /// (`:60`) are interpreted as `:59 + 1s`. RFC 850 years use the caller's UTC
 /// calendar with the RFC's relative 50-year future boundary.
+/// Outer ASCII whitespace is trimmed. Weekday tokens must be valid, but their
+/// agreement with the calendar date is deliberately not checked. At a Feb 29
+/// `now`, the +50-year anniversary is Feb 28 at the same UTC time: that instant is
+/// included, while March 1 resolves to the previous century.
 ///
 /// The value is never logged or echoed: an unparseable header is reported as
 /// `None` and its text goes no further.
@@ -170,7 +174,13 @@ fn parse_rfc850(value: &str, now: i128) -> Option<i64> {
     if year > now_year + 50 {
         year -= 100;
     }
-    let boundary = (wide_days_from_civil(now_year + 50, now_month, now_day) * SECONDS_PER_DAY
+    // The anniversary of Feb 29 is Feb 28 in a non-leap target year.
+    let boundary_day = if now_month == 2 && now_day == 29 {
+        28
+    } else {
+        now_day
+    };
+    let boundary = (wide_days_from_civil(now_year + 50, now_month, boundary_day) * SECONDS_PER_DAY
         + now_seconds.rem_euclid(SECONDS_PER_DAY))
         * 1_000_000_000
         + now.rem_euclid(1_000_000_000);
