@@ -1,7 +1,7 @@
-# Wave A alpha migration
+# Migrate from 0.0.0-alpha.2 to 0.1.0
 
-These are unreleased source and behavior corrections on the `0.0.0-alpha.2`
-development line, not a new crate release.
+These source and behavior changes prepare the `0.0.0-alpha.2` development line
+for `0.1.0`. The manifests remain at the alpha version until release preparation.
 
 - Construct delays with `Delay::fixed(wait)`, `Delay::exponential(base, max)`,
   `Delay::decorrelated_jitter(base, max)`, or `Delay::full_jitter(base, max)`.
@@ -17,6 +17,16 @@ development line, not a new crate release.
       }
   }
   ```
+
+- Match `RetryPolicyError` with a wildcard arm. Match extensible fields such as
+  `RetryPolicyError::MaxBelowBase { .. }` with `..`; do not construct those variants.
+- Replace raw rate-limit arguments with validated `GcraLimit` values. Handle
+  `RateLimitDecision::Allowed` and `Denied` separately from store errors and
+  retain a conservative wildcard arm for future decisions.
+- Use `attempt_sequential` for ordered multi-key admission, not atomic
+  all-or-nothing acquisition.
+- `Policy::fallback` callbacks must implement `Fn + Send + Sync`, not `FnMut`.
+  Put shared mutable state behind synchronization rather than capturing a mutable borrow.
 
 - `SequentialDecision::Incomplete` now reports `acquired`, `failed_index`, and
   `cause`. All acquired charges remain consumed. There is no automatic timestamp

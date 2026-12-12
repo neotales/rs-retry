@@ -22,7 +22,7 @@ cargo add neotales-retry
 use std::time::Duration;
 use neotales_retry::{Delay, RetryPolicy};
 
-let policy = RetryPolicy::new(3, Delay::Fixed(Duration::from_millis(1))).unwrap();
+let policy = RetryPolicy::new(3, Delay::fixed(Duration::from_millis(1))).unwrap();
 let mut replies = [Err("busy"), Ok("done")].into_iter();
 let result = policy.run_simple(|| replies.next().unwrap(), |error| *error == "busy");
 assert_eq!(result, Ok("done"));
@@ -70,7 +70,7 @@ This test uses ready futures and polls to completion without a runtime. Dropping
 use std::{future::{Future, ready}, pin::pin, task::{Context, Poll, Waker}, time::Duration};
 use neotales_retry::{Delay, RetryDecision, RetryOptions, RetryPolicy};
 
-let policy = RetryPolicy::new(2, Delay::Fixed(Duration::ZERO)).unwrap();
+let policy = RetryPolicy::new(2, Delay::fixed(Duration::ZERO)).unwrap();
 let mut replies = [Err("busy"), Ok("done")].into_iter();
 let mut future = pin!(policy.run_async_report(
 	|| ready(replies.next().unwrap()),

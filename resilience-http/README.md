@@ -44,6 +44,10 @@ let wait = retry_after(
 	Duration::from_secs(30),
 );
 assert_eq!(wait, Some(Duration::from_secs(30)));
+// Combine the server minimum with your policy's next backoff.
+let policy_wait = Duration::from_millis(100);
+let retry_wait = policy_wait.max(wait.unwrap_or(Duration::ZERO));
+assert_eq!(retry_wait, Duration::from_secs(30));
 ```
 
 **Check method and body replay safety.** `may_retry_method` accepts `GET`, `HEAD`, `OPTIONS`, `TRACE`, `PUT`, and `DELETE` only with a rewindable body.
@@ -53,12 +57,14 @@ assert_eq!(wait, Some(Duration::from_secs(30)));
 use http::Method;
 use neotales_resilience_http::may_retry_method;
 
-assert!(may_retry_method(&Method::GET, true));
+let body_rewindable = true;
+assert!(may_retry_method(&Method::GET, body_rewindable));
 assert!(!may_retry_method(&Method::GET, false));
-assert!(!may_retry_method(&Method::POST, true));
+assert!(!may_retry_method(&Method::POST, body_rewindable));
 ```
 
-The crate sends no request and owns no retry loop. Pass its answers into the predicate of a retry policy such as `neotales-retry`.
+The crate sends no request and owns no retry loop. Use status and replay checks to decide whether to retry.
+Pass the parsed duration into your wait decision, such as `neotales_retry::RetryDecision::RetryAfter`, not a Boolean predicate.
 
 ## Licence
 

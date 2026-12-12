@@ -11,6 +11,10 @@ for features in --all-features --no-default-features; do
   RUSTDOCFLAGS="-D warnings" cargo doc --workspace "$features" --no-deps --locked
 done
 
-if command -v vjs >/dev/null; then
-  vjs .github/scripts/check-action-pins.vts
-fi
+command -v vjs >/dev/null || { echo "vjs is required for release-gate checks" >&2; exit 1; }
+vjs .github/scripts/check-action-pins.vts
+fixtures=$(mktemp -d "${TMPDIR:?set TMPDIR for gate fixtures}/rs-retry-gates.XXXXXX")
+trap 'rm -rf "$fixtures"' EXIT
+cargo metadata --no-deps --format-version 1 --locked > "$fixtures/meta.json"
+METADATA_PATH="$fixtures/meta.json" vjs .github/scripts/check-msrv.vts
+TMPDIR="$fixtures" vjs .github/scripts/test-release-gates.vts

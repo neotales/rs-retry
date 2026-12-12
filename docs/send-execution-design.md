@@ -7,7 +7,10 @@ other pipeline policies. `execute_async` remains local-future capable. In
 particular, callers may use `Rc`, `RefCell`, and non-`Send` operation and
 sleeper futures. Do not add `Send` bounds to that method.
 
-## Reproduction and diagnosis
+## Historical reproduction and diagnosis
+
+This section describes the `v0.0.0-alpha.2` baseline before the cancellation
+and admission corrections. It is not the current cancellation contract.
 
 At commit `5a652fe`, even an empty pipeline with an immediately ready, entirely
 `Send` operation fails `fn require_send(_: impl Send) {}` when passed the
@@ -19,11 +22,16 @@ not `Sync`; hedge also stores local-only erased attempt and delay futures.
 suspension would also make a future non-`Send`. Strengthening the existing
 erased future and all callback bounds would break existing local callers.
 
-Cancellation currently wakes bulkhead acquisition, but an operation or retry
-sleeper that stays pending is not independently woken by `Cancellation`.
+At that baseline, cancellation woke bulkhead acquisition, but an operation or
+retry sleeper that stayed pending was not independently woken by `Cancellation`.
 `RetryPolicy::with_budget` is a limit on starting later attempts, not an
 interrupting deadline. A total wall-clock budget requires a surrounding
 `Policy::timeout` and a real caller-supplied timer.
+
+The shipped async cancellation now wakes pending execution and drops losing
+work. Standalone `CircuitBreaker::try_admit` and `Bulkhead::acquire_async`
+support admission around `Send` work. Use `execute_idempotent_retry` for the
+narrow `Send` retry runner; it does not implement the full pipeline proposed below.
 
 ## Proposed shared engine
 

@@ -22,7 +22,7 @@ cargo add neotales-resilience
 use std::time::Duration;
 use neotales_resilience::{Class, Classified, Delay, Exec, Outcome, Pipeline, Policy, RetryPolicy};
 
-let retry = RetryPolicy::new(2, Delay::Fixed(Duration::from_millis(1))).unwrap();
+let retry = RetryPolicy::new(2, Delay::fixed(Duration::from_millis(1))).unwrap();
 let pipeline = Pipeline::new([Policy::retry(retry)]);
 let mut replies = [Err("busy"), Ok("done")].into_iter();
 let outcome = pipeline.execute_sync_with(
@@ -40,48 +40,24 @@ assert_eq!(outcome.attempts(), 2);
 Downstream matches on `#[non_exhaustive]` enums need a wildcard arm, and extensible variant fields need `..`.
 For a single call without retries, use [`execute_sync`](https://docs.rs/neotales-resilience/latest/neotales_resilience/struct.Pipeline.html#method.execute_sync).
 
-**Compose admission with a `Send` retry future.** Hold the bulkhead slot across retries and settle the breaker once for the final outcome.
-Calling `execute_idempotent_retry` asserts that the work is safe to repeat. Refuse errors with unknown commit outcomes.
+**Settle circuit-breaker admission.** Record the final result once, after all retries.
 
 ```rust
-use std::{future::{Future, pending, ready}, pin::pin, task::{Context, Poll, Waker}, time::Duration};
-use neotales_resilience::{
-	Bulkhead, Cancellation, CircuitBreaker, Delay, RetryOutcome, RetryPolicy, execute_idempotent_retry,
-};
+use std::time::Duration;
+use neotales_resilience::{BreakerState, CircuitBreaker};
 
 let breaker = CircuitBreaker::new(3, Duration::from_secs(5)).unwrap();
-let bulkhead = Bulkhead::new(8, 16);
-let cancel = Cancellation::new();
-let work = async {
-	let admission = breaker.try_admit().expect("breaker admits this call");
-	let _slot = bulkhead.acquire_async().await.expect("capacity available");
-	let policy = RetryPolicy::new(2, Delay::Fixed(Duration::ZERO)).unwrap();
-	let outcome = execute_idempotent_retry(
-		policy, &cancel, pending(), || ready(Ok::<_, &str>("done")),
-		|error| *error == "busy", || 0, |_| ready(()),
-	).await;
-	match outcome {
-		RetryOutcome::Success { value, .. } => {
-			let _ = admission.success();
-			assert_eq!(value, "done");
-		}
-		RetryOutcome::Failure { .. } => { let _ = admission.failure(); }
-		_ => admission.ignore(),
-	}
-};
-fn require_send(_: &impl Send) {}
-require_send(&work);
-let mut work = pin!(work);
-assert!(matches!(
-	work.as_mut().poll(&mut Context::from_waker(Waker::noop())),
-	Poll::Ready(())
-));
+let admission = breaker.try_admit().expect("breaker admits this call");
+let _ = admission.success();
+assert_eq!(breaker.state(), BreakerState::Closed);
 ```
 
-This test uses ready work, no deadline, and a zero-delay sleeper. For production, supply your executor's timer for waits and deadlines.
-The zero random draw is a deterministic test input, unused by `Delay::Fixed`.
-Unlike this retry-only function, [`execute_async`](https://docs.rs/neotales-resilience/latest/neotales_resilience/struct.Pipeline.html#method.execute_async)
-supports the full pipeline but returns a local, non-`Send` future.
+For `Send` work, combine standalone admission with
+[`execute_idempotent_retry`](https://docs.rs/neotales-resilience/latest/neotales_resilience/fn.execute_idempotent_retry.html).
+Hold a [`Bulkhead::acquire_async`](https://docs.rs/neotales-resilience/latest/neotales_resilience/struct.Bulkhead.html#method.acquire_async)
+permit across retries. Retry only repeatable work, never an unknown commit outcome.
+[`execute_async`](https://docs.rs/neotales-resilience/latest/neotales_resilience/struct.Pipeline.html#method.execute_async)
+supports the full pipeline with local, non-`Send` futures.
 
 **Bound per-key admission with GCRA.** `in_memory` limits storage to 10,000 live keys, 256 bytes per key, and 64 bytes per value.
 Store errors return `Err`, separately from quota denial. This test polls an uncontended local check to completion.

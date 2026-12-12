@@ -77,6 +77,8 @@ jobs:
       - name: Package without publishing
         run: |
           set -euo pipefail
+          expected_version=$(sed -n 's/^version = "\(.*\)"$/\1/p' retry/Cargo.toml)
+          test -n "$expected_version"
           cargo publish -p neotales-retry --dry-run --locked
           cargo publish -p neotales-resilience-http --dry-run --locked
           set +e
@@ -87,9 +89,7 @@ jobs:
           if [ "$status" -eq 0 ]; then
             exit 0
           fi
-          if printf '%s\n' "$output" | grep -F 'failed to select a version for the requirement' >/dev/null \
-            && printf '%s\n' "$output" | grep -F 'neotales-retry' >/dev/null \
-            && printf '%s\n' "$output" | grep -F "candidate versions found which didn't match" >/dev/null; then
+          if printf '%s\n' "$output" | grep -Fx "error: failed to select a version for the requirement \`neotales-retry = \"=$expected_version\"\`" >/dev/null; then
             echo "expected: resilience dry-run cannot see the unpublished retry version on the index yet"
             exit 0
           fi
@@ -108,11 +108,17 @@ jobs:
 
       - uses: ./.github/actions/setup-vjs
 
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache: "false"
+
       - name: Compare the tag with all three manifests
         id: check
         env:
           TAG: ${{ github.ref_name }}
-        run: vjs .github/scripts/check-tag-version.vts
+        run: |
+          cargo metadata --no-deps --format-version 1 --locked > metadata.json
+          vjs .github/scripts/check-tag-version.vts
 
   publish:
     name: publish to crates.io
@@ -135,6 +141,8 @@ jobs:
       - uses: ./.github/actions/setup-rust
         with:
           cache: "false"
+
+      - uses: ./.github/actions/setup-vjs
 
       # Fails when a crate does not exist on crates.io yet, or when the trusted
       # publisher does not match this repository, this workflow file and an
@@ -162,16 +170,45 @@ jobs:
             local crate="$1" version="$2" code
             code=$(curl -sS -o /dev/null -w '%{http_code}' \
               -H 'User-Agent: neotales-release (https://github.com/neotales)' \
-              "https://crates.io/api/v1/crates/${crate}/${version}" || echo 000)
-            [ "$code" = "200" ]
+              "https://crates.io/api/v1/crates/${crate}/${version}") || return 2
+            case "$code" in
+              200) return 0 ;;
+              404) return 1 ;;
+              *) echo "::error::registry lookup failed: HTTP $code" >&2; return 2 ;;
+            esac
+          }
+
+          verify_existing() {
+            local package="$1" checksum
+            cargo package -p "$package" --locked --no-verify || {
+              echo "::error::$package $VERSION provenance failed: local archive could not be built"
+              return 1
+            }
+            checksum=$(sha256sum "target/package/${package}-${VERSION}.crate") || return 1
+            checksum="${checksum%% *}"
+            curl --fail --silent --show-error \
+              "https://index.crates.io/ne/ot/${package}" \
+              -o "$RUNNER_TEMP/sparse-index.jsonl" || {
+                echo "::error::$package $VERSION provenance failed: sparse-index fetch failed"
+                return 1
+              }
+            INDEX_PATH="$RUNNER_TEMP/sparse-index.jsonl" PACKAGE="$package" \
+              CHECKSUM="$checksum" vjs .github/scripts/verify-sparse-index.vts || {
+                echo "::error::$package $VERSION exists but artifact provenance could not be verified"
+                return 1
+              }
           }
 
           publish_crate() {
             local package="$1" version="$VERSION"
             local attempt output status
             if registry_has "$package" "$version"; then
-              echo "$package $version is already on crates.io; not publishing again"
+              verify_existing "$package" || return 1
+              echo "$package $version has verified provenance; not publishing again"
               return 0
+            else
+              status=$?
+              if [ "$status" -ne 1 ]; then return "$status"; fi
             fi
             for attempt in $(seq 1 15); do
               set +e
@@ -184,7 +221,8 @@ jobs:
                 return 0
               fi
               if printf '%s\n' "$output" | grep -F 'already uploaded' >/dev/null; then
-                echo "$package $version already uploaded; not publishing again"
+                verify_existing "$package" || return 1
+                echo "$package $version already uploaded with verified provenance"
                 return 0
               fi
               if printf '%s\n' "$output" | grep -F 'failed to select a version for the requirement' >/dev/null \

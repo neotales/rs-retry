@@ -33,7 +33,7 @@ cargo add neotales-retry
 use std::time::Duration;
 use neotales_retry::{Delay, RetryPolicy};
 
-let policy = RetryPolicy::new(3, Delay::Fixed(Duration::from_millis(1))).unwrap();
+let policy = RetryPolicy::new(3, Delay::fixed(Duration::from_millis(1))).unwrap();
 let mut replies = [Err("busy"), Ok("done")].into_iter();
 let result = policy.run_simple(|| replies.next().unwrap(), |error| *error == "busy");
 assert_eq!(result, Ok("done"));
@@ -42,7 +42,7 @@ assert_eq!(result, Ok("done"));
 ## Develop
 
 Use Rust 1.100.0. From the workspace root, run the formatting, Clippy, test, doctest, and documentation checks.
-Install `vjs` to include the action-pin check.
+Install `vjs` and set `TMPDIR` to a writable scratch directory for the release-gate fixtures.
 
 ```sh
 ./tools/gates.sh

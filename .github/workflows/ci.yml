@@ -99,6 +99,12 @@ jobs:
           cargo metadata --no-deps --format-version 1 --locked > metadata.json
           vjs .github/scripts/check-msrv.vts
 
+      - name: Release-gate regression fixtures
+        env:
+          TMPDIR: ${{ runner.temp }}
+          METADATA_PATH: metadata.json
+        run: vjs .github/scripts/test-release-gates.vts
+
       - name: Test on the minimum supported Rust version
         run: cargo test --workspace --all-targets --all-features --locked
 

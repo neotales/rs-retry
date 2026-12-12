@@ -1,50 +1,59 @@
 import { appendFileSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { resolve } from "node:path";
 import process from "node:process";
-import { parseToml, type TomlTable } from "./toml.vts";
 
-function asTable(value: unknown): TomlTable {
-  return typeof value === "object" && value !== null && !Array.isArray(value)
-    ? value as TomlTable
-    : {};
+const EXPECTED = ["neotales-retry", "neotales-resilience", "neotales-resilience-http"];
+
+// Cargo parses TOML; this scanner only enforces an explicit package version.
+function literalVersion(file: string, version: string): void {
+  let inPackage = false;
+  let found = 0;
+  for (const line of readFileSync(file, "utf8").split(/\r?\n/)) {
+    if (/^\s*\[/.test(line)) inPackage = /^\s*\[package\]\s*(?:#.*)?$/.test(line);
+    if (!inPackage || !/^\s*version(?:\s|[.=])/.test(line)) continue;
+    const match = /^\s*version\s*=\s*"([^"]+)"\s*(?:#.*)?$/.exec(line);
+    if (match?.[1] !== version) throw new Error(`${file}: package version must be literal "${version}"`);
+    found++;
+  }
+  if (found !== 1) throw new Error(`${file}: expected one explicit package version`);
 }
 
-function main(): number {
-  const root = process.argv[2] ?? process.env.MANIFEST_ROOT ?? ".";
-  const tag = process.env.TAG;
-  if (!tag) throw new Error("TAG environment variable is required");
-  const manifests = ["retry", "resilience", "resilience-http"].map((crate) => {
-    const file = join(root, crate, "Cargo.toml");
-    const manifest = parseToml(readFileSync(file, "utf8"));
-    const version = asTable(manifest.package).version;
-    if (typeof version !== "string" || version.length === 0) {
-      throw new Error(`${file} [package].version must be a non-empty literal string`);
-    }
-    console.log(`${crate}: ${version}`);
-    return { manifest, version };
-  });
-  const version = manifests[0]!.version;
-  if (manifests.some((entry) => entry.version !== version)) {
-    throw new Error("the crates carry different versions");
+function main(): void {
+  const metadata = JSON.parse(readFileSync(process.env.METADATA_PATH ?? "metadata.json", "utf8"));
+  const packages = metadata.packages;
+  if (!Array.isArray(packages) || packages.length !== EXPECTED.length ||
+      new Set(packages.map((pkg) => pkg.name)).size !== EXPECTED.length ||
+      EXPECTED.some((name) => !packages.some((pkg) => pkg.name === name)) ||
+      !Array.isArray(metadata.workspace_members) ||
+      metadata.workspace_members.length !== EXPECTED.length ||
+      packages.some((pkg) => !metadata.workspace_members.includes(pkg.id))) {
+    throw new Error("workspace must contain exactly the three expected packages");
   }
-  const sibling = asTable(asTable(manifests[1]!.manifest.dependencies)["neotales-retry"]);
-  if (sibling.version !== `=${version}` || sibling.path !== "../retry") {
-    throw new Error("resilience must pin neotales-retry by exact version and path ../retry");
+  const version = packages[0].version;
+  if (typeof version !== "string" || !version || packages.some((pkg) => pkg.version !== version)) {
+    throw new Error("the crates must carry the same non-empty version");
   }
-  const http = asTable(manifests[2]!.manifest.dependencies);
-  if ("neotales-retry" in http || "neotales-resilience" in http) {
-    throw new Error("resilience-http must not depend on sibling crates");
+  for (const pkg of packages) literalVersion(pkg.manifest_path, version);
+  const resilience = packages.find((pkg) => pkg.name === "neotales-resilience");
+  const retryPath = resolve(metadata.workspace_root, "retry");
+  if (resilience.dependencies.length !== 1 ||
+      resilience.dependencies[0].name !== "neotales-retry" ||
+      resilience.dependencies[0].kind !== null ||
+      resilience.dependencies[0].req !== `=${version}` ||
+      resilience.dependencies[0].path !== retryPath) {
+    throw new Error("resilience must depend only on the exact workspace retry version and path");
   }
-  if (tag !== `v${version}`) throw new Error(`tag ${tag} does not match v${version}`);
-  if (process.env.GITHUB_OUTPUT) {
-    appendFileSync(process.env.GITHUB_OUTPUT, `version=${version}\n`);
+  const http = packages.find((pkg) => pkg.name === "neotales-resilience-http");
+  if (http.dependencies.some((dep) => ["neotales-retry", "neotales-resilience"].includes(dep.name))) {
+    throw new Error("resilience-http must not depend on siblings, including aliased/dev/build dependencies");
   }
-  console.log(`tag: ${tag}`);
-  return 0;
+  if (process.env.TAG !== `v${version}`) throw new Error(`tag must match v${version}`);
+  if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, `version=${version}\n`);
+  console.log(`verified three workspace packages: v${version}`);
 }
 
 try {
-  process.exitCode = main();
+  main();
 } catch (error) {
   console.error(`::error::${error instanceof Error ? error.message : String(error)}`);
   process.exitCode = 1;

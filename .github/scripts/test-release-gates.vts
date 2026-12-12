@@ -1,0 +1,130 @@
+// Run from the repo root. All fixtures are isolated and removed, including on failure.
+import { mkdirSync, readFileSync, writeFileSync, rmSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { spawnSync } from "node:child_process";
+import process from "node:process";
+
+const tmp = process.env.TMPDIR;
+if (!tmp) throw new Error("TMPDIR is required");
+const root = join(tmp, "vjs-waveb-neg");
+mkdirSync(root, { recursive: true });
+let count = 0;
+function check(label: string, script: string, env: Record<string, string>, succeeds: boolean): void {
+  const result = spawnSync("vjs", [`.github/scripts/${script}.vts`], {
+    env: { ...process.env, ...env }, encoding: "utf8",
+  });
+  if (result.error || result.status === null || (result.status === 0) !== succeeds) {
+    throw new Error(`${label}: unexpected exit ${result.status}: ${result.error ?? ""}\n${result.stdout}\n${result.stderr}`);
+  }
+  count++;
+  console.log(`ok: ${label}`);
+}
+
+try {
+  const actions = join(root, "actions");
+  mkdirSync(actions, { recursive: true });
+  const sha = "a".repeat(40);
+  const digest = "b".repeat(64);
+  const pinCases: [string, string, boolean][] = [
+    ["flow floating", "steps: [{ uses: actions/checkout@v7 }]", false],
+    ["multiple flow entries", `steps: [{ uses: ./.github/actions/setup-vjs }, { uses: actions/checkout@v7 }]`, false],
+    ["quoted flow key", 'steps: [{ "uses": actions/checkout@v7 }]', false],
+    ["bad Docker digest", "- uses: docker://alpine@sha256:nothex", false],
+    ["short Docker digest", "- uses: docker://alpine@sha256:abcd", false],
+    ["floating Docker", "- uses: docker://alpine:latest", false],
+    ["missing version comment", `- uses: actions/checkout@${sha}`, false],
+    ["floating action", "- uses: actions/checkout@v4 # v4", false],
+    ["bad local path", "- uses: ../setup", false],
+    ["local action", "- uses: ./.github/actions/setup-vjs", true],
+    ["Docker digest", `- uses: docker://alpine@sha256:${digest}`, true],
+    ["SHA and version", `- uses: "actions/checkout@${sha}" # v7`, true],
+    ["commented flow ignored", `# steps: [{ uses: actions/checkout@v7 }]\n- uses: ./local`, true],
+    ["hash inside quotes", `- uses: "actions/checkout@${sha} # not a comment"`, false],
+  ];
+  for (const [label, line, pass] of pinCases) {
+    writeFileSync(join(actions, "fixture.yml"), `${line}\n`);
+    check(label, "check-action-pins", { ACTION_PINS_DIR: actions }, pass);
+  }
+
+  const source = JSON.parse(readFileSync(process.env.METADATA_PATH ?? join(tmp, "meta.json"), "utf8"));
+  function metadataCase(label: string, mutate: (metadata: any) => void, pass = false, tag = "v0.0.0-alpha.2"): void {
+    const metadata = JSON.parse(JSON.stringify(source));
+    metadata.workspace_root = root;
+    for (const pkg of metadata.packages) {
+      const dir = join(root, pkg.name.replace("neotales-", ""));
+      mkdirSync(dir, { recursive: true });
+      pkg.manifest_path = join(dir, "Cargo.toml");
+      writeFileSync(pkg.manifest_path, `[package]\nname = "${pkg.name}"\nversion = "${pkg.version}"\n`);
+      for (const dep of pkg.dependencies) {
+        if (dep.name === "neotales-retry") dep.path = resolve(root, "retry");
+      }
+    }
+    mutate(metadata);
+    const file = join(root, "metadata.json");
+    writeFileSync(file, JSON.stringify(metadata));
+    check(label, "check-tag-version", { METADATA_PATH: file, TAG: tag, GITHUB_OUTPUT: join(root, "output") }, pass);
+  }
+  metadataCase("metadata positive", () => {}, true);
+  metadataCase("missing member", (m) => { m.packages.pop(); m.workspace_members.pop(); });
+  metadataCase("extra workspace member", (m) => { m.workspace_members.push("unexpected"); });
+  metadataCase("wrong package name", (m) => { m.packages[0].name = "wrong"; });
+  metadataCase("wrong version", (m) => { m.packages[1].version = "0.1.0"; });
+  metadataCase("aliased HTTP dev dependency", (m) => {
+    m.packages.find((p) => p.name === "neotales-resilience-http").dependencies.push({
+      name: "neotales-retry", rename: "innocent", kind: "dev",
+    });
+  });
+  metadataCase("loose sibling pin", (m) => {
+    m.packages.find((p) => p.name === "neotales-resilience").dependencies[0].req = "0.0.0-alpha.2";
+  });
+  metadataCase("wrong sibling path", (m) => {
+    m.packages.find((p) => p.name === "neotales-resilience").dependencies[0].path = join(root, "other", "retry");
+  });
+  metadataCase("unexpected external dependency", (m) => {
+    m.packages.find((p) => p.name === "neotales-resilience").dependencies.push({ name: "external" });
+  });
+  metadataCase("nonliteral version", (m) => {
+    writeFileSync(m.packages[0].manifest_path, '[package]\nversion.workspace = true\n');
+  });
+  metadataCase("wrong tag", () => {}, false, "v0.1.0");
+
+  // Exercise the actual workflow predicate, including shell quoting.
+  const workflow = readFileSync(".github/workflows/release.yml", "utf8");
+  const predicate = workflow.split("\n").find((line) => line.includes("| grep -Fx "));
+  if (!predicate) throw new Error("release dry-run predicate is missing");
+  const expected = 'error: failed to select a version for the requirement `neotales-retry = "=0.0.0-alpha.2"`';
+  for (const [label, output, pass] of [
+    ["exact unpublished sibling", expected, true],
+    ["wrong unpublished version", expected.replace("alpha.2", "alpha.3"), false],
+    ["wrong unpublished package", expected.replace("neotales-retry", "other"), false],
+    ["loose unpublished requirement", expected.replace("=0.0.0", "^0.0.0"), false],
+    ["unrelated diagnostic fragments", "failed to select a version for the requirement\nneotales-retry\ncandidate versions found which didn't match", false],
+  ] as const) {
+    const result = spawnSync("bash", ["-c", `${predicate.trim()}\nexit 0\nelse\nexit 1\nfi`], {
+      env: { ...process.env, output, expected_version: "0.0.0-alpha.2" }, encoding: "utf8",
+    });
+    if (result.error || result.status === null || (result.status === 0) !== pass) {
+      throw new Error(`${label}: dry-run predicate failed: ${result.stderr}`);
+    }
+    count++;
+    console.log(`ok: ${label}`);
+  }
+
+  const index = join(root, "index.jsonl");
+  const record = { name: "neotales-retry", vers: "0.0.0-alpha.2", yanked: false, cksum: digest };
+  for (const [label, entry, pass] of [
+    ["index matching checksum", record, true],
+    ["index checksum mismatch", { ...record, cksum: "c".repeat(64) }, false],
+    ["index yanked", { ...record, yanked: true }, false],
+    ["index missing version", { ...record, vers: "0.1.0" }, false],
+    ["index wrong package", { ...record, name: "other" }, false],
+  ] as const) {
+    writeFileSync(index, `${JSON.stringify(entry)}\n`);
+    check(label, "verify-sparse-index", {
+      INDEX_PATH: index, PACKAGE: record.name, VERSION: record.vers, CHECKSUM: digest,
+    }, pass);
+  }
+  console.log(`passed ${count} release-gate fixtures`);
+} finally {
+  rmSync(root, { recursive: true, force: true });
+}

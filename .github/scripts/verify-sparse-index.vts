@@ -1,0 +1,20 @@
+import { readFileSync } from "node:fs";
+import process from "node:process";
+
+try {
+  const { INDEX_PATH, PACKAGE, VERSION, CHECKSUM } = process.env;
+  if (!INDEX_PATH || !PACKAGE || !VERSION || !CHECKSUM || !/^[0-9a-f]{64}$/.test(CHECKSUM)) {
+    throw new Error("INDEX_PATH, PACKAGE, VERSION and a lowercase SHA-256 CHECKSUM are required");
+  }
+  const records = readFileSync(INDEX_PATH, "utf8").split(/\r?\n/).filter((line) => line.trim())
+    .map((line) => JSON.parse(line)).filter((entry) => entry.vers === VERSION);
+  if (records.length !== 1) throw new Error(`${PACKAGE} ${VERSION}: expected exactly one sparse-index version record`);
+  const record = records[0];
+  if (record.name !== PACKAGE || record.yanked !== false || record.cksum !== CHECKSUM) {
+    throw new Error(`${PACKAGE} ${VERSION}: sparse-index provenance failed (name, yanked status or checksum mismatch)`);
+  }
+  console.log(`verified ${PACKAGE} ${VERSION}: non-yanked, matching archive checksum`);
+} catch (error) {
+  console.error(`::error::${error instanceof Error ? error.message : String(error)}`);
+  process.exitCode = 1;
+}
