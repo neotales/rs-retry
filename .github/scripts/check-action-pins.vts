@@ -17,7 +17,7 @@ function splitComment(line: string): [string, string] {
       quote = "";
     } else if (!quote && (char === "'" || char === '"')) {
       quote = char;
-    } else if (!quote && char === "#" && (i === 0 || /\s/.test(line[i - 1]!))) {
+    } else if (!quote && char === "#" && (i === 0 || /[ \t]/.test(line[i - 1]!))) {
       return [line.slice(0, i), line.slice(i + 1).trim()];
     }
   }
@@ -65,47 +65,49 @@ function main(): number {
     for (let i = 0; i < lines.length; i++) {
       const lineNumber = i + 1;
       const line = lines[i]!;
-      if (!line.trim() || line.trimStart().startsWith("#")) continue;
-      const indent = line.length - line.trimStart().length;
+      if (/^[ \t]*(?:#|$)/.test(line)) continue;
+      const indent = /^[ \t]*/.exec(line)![0].length;
       if (scalarIndent !== null && indent > scalarIndent) continue;
       scalarIndent = null;
       if (stepsIndent !== null && indent <= stepsIndent) stepsIndent = null;
       const [code, comment] = splitComment(line);
-      const text = code.trim();
-      const mapping = /^(?:-\s+)?([A-Za-z0-9_.-]+):(?:\s+(.*))?$/.exec(text);
-      const sequence = /^-\s+[^\[{].*$/.test(text);
+      const text = code.replace(/^[ \t]+|[ \t]+$/g, "");
+      const mapping = /^(?:-[ \t]+)?([A-Za-z0-9_.-]+):(?:[ \t]+(.*))?$/.exec(text);
+      const sequence = /^-[ \t]+[^\[{].*$/.test(text);
       const key = mapping?.[1];
-      const raw = (mapping?.[2] ?? "").trim();
+      const raw = (mapping?.[2] ?? "").replace(/^[ \t]+|[ \t]+$/g, "");
       // In "- run: |", sibling mapping keys sit two columns beyond the
       // sequence dash. They are NOT part of the scalar's shell body.
-      const mappingIndent = indent + (/^-\s+/.exec(text)?.[0].length ?? 0);
+      const mappingIndent = indent + (/^-[ \t]+/.exec(text)?.[0].length ?? 0);
       // GitHub expressions are scalar interpolation, not YAML flow mappings.
       // Only mask them after recognizing a block mapping/sequence.
       const structure = text.replace(/\$\{\{.*?\}\}/g, "EXPRESSION");
       const flow = raw.startsWith("[");
       const safeFlow = flow && key && stepsIndent === null && FLOW_SCALAR_KEYS.has(key) &&
         /^\[[^\[\]{}:]+\]$/.test(raw) &&
-        raw.slice(1, -1).split(",").every((item) => /^\s*(?:[A-Za-z0-9_.*\/-]+|"[^"{}:\[\]]+"|'[^'{}:\[\]]+')\s*$/.test(item));
+        raw.slice(1, -1).split(",").every((item) => /^[ \t]*(?:[A-Za-z0-9_.*\/-]+|"[^"{}:\[\]]+"|'[^'{}:\[\]]+')[ \t]*$/.test(item));
       // Remove quoted scalar contents only for node-property detection (quoted globs
       // such as "**" are ordinary scalars). Flow delimiters remain forbidden.
       const quotedMasked = structure.replace(/"(?:\\.|[^"\\])*"|'(?:''|[^'])*'/g, "SCALAR");
       // GitHub's implicit if expressions use && between operands; that
-      // operator is not an anchor at a YAML node start.
-      const unquoted = key === "if" ? quotedMasked.replace(/(\S)\s+&&\s+(?=\S)/g, "$1 AND ") : quotedMasked;
-      const valueStructure = mapping ? unquoted.replace(/^(?:-\s+)?[A-Za-z0-9_.-]+:\s*/, "") :
-        unquoted.replace(/^-\s+/, "");
+      // operator is not an anchor at a YAML node start. Only search within the
+      // value so the mapping colon cannot serve as the left operand.
+      const unquoted = quotedMasked.replace(/^([ \t]*(?:-[ \t]+)?if:[ \t]+)(.*)$/, (_, prefix, value) =>
+        prefix + value.replace(/([^ \t\r\n])[ \t]+&&[ \t]+(?=[^ \t\r\n])/g, "$1 AND "));
+      const valueStructure = mapping ? unquoted.replace(/^(?:-[ \t]+)?[A-Za-z0-9_.-]+:[ \t]*/, "") :
+        unquoted.replace(/^-[ \t]+/, "");
       if ((!mapping && !sequence) || /[{}]/.test(structure) ||
           (/[\[\]]/.test(structure) && !safeFlow) ||
-          /:\s|:$/.test(valueStructure) ||
+          /:[ \t]|:$/.test(valueStructure) ||
           /^%/.test(text) ||
-          /(^|[\s:,\[\]])(?:!|[&*]\S|\?(?:\s|:)|<<:)/.test(unquoted) ||
-          /^(?:-\s+)?["'].*["']\s*:/.test(text)) {
+          /(?:^|[ \t]|:[ \t]|-[ \t])(?:!|&[^ \t\r\n]|\*[^ \t\r\n]|\?(?:[ \t]|$|:)|<<:)/.test(unquoted) ||
+          /^(?:-[ \t]+)?["'].*["'][ \t]*:/.test(text)) {
         errors.push(`${filePath}:${lineNumber}: unsupported YAML structure; use safe block YAML`);
         continue;
       }
       if (key === "steps") stepsIndent = mappingIndent;
       if (mapping && /^[|>][-+]?$/.test(raw)) scalarIndent = mappingIndent;
-      if (!mapping && /^-\s+[|>][-+]?$/.test(text)) scalarIndent = indent;
+      if (!mapping && /^-[ \t]+[|>][-+]?$/.test(text)) scalarIndent = indent;
       if (key !== "uses") continue;
       if (/[{}\[\],]/.test(raw)) {
         errors.push(`${filePath}:${lineNumber}: unsupported flow-style uses`);
