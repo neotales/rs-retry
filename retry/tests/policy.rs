@@ -8,7 +8,7 @@ use std::{
     time::Duration,
 };
 
-use neotales_retry::{Delay, InvalidPolicy, RetryPolicy};
+use neotales_retry::{Delay, RetryPolicy, RetryPolicyError};
 
 /// A wait short enough that no test spends real time in it.
 const ONE_MS: Duration = Duration::from_millis(1);
@@ -43,7 +43,7 @@ fn fixed_delays_repeat_until_success() {
 fn a_zero_attempt_policy_is_rejected() {
     assert_eq!(
         RetryPolicy::new(0, Delay::Fixed(ONE_MS)),
-        Err(InvalidPolicy)
+        Err(RetryPolicyError::ZeroAttempts)
     );
 }
 

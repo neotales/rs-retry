@@ -1,6 +1,6 @@
 [package]
 name = "neotales-resilience-http"
-description = "HTTP classification and replay checks for neotales-resilience"
+description = "HTTP retry classification, replay checks, and Retry-After parsing without a transport"
 version = "0.0.0-alpha.2"
 edition = "2024"
 rust-version = "1.100"
@@ -8,12 +8,17 @@ license = "MIT"
 repository = "https://github.com/neotales/rs-retry"
 authors = ["x0craft"]
 readme = "README.md"
+keywords = ["http", "retry", "retry-after", "backoff", "idempotency"]
+categories = ["web-programming::http-client"]
 
 [lib]
 path = "src/lib.rs"
 
 [dependencies]
 http = "1"
+
+[dev-dependencies]
+neotales-retry = { path = "../retry", version = "=0.0.0-alpha.2" }
 
 [lints]
 workspace = true

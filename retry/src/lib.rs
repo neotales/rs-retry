@@ -14,6 +14,7 @@ use std::{
 ///
 /// The shape is chosen when the policy is built and never changes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum Delay {
     /// Wait the same duration before every retry.
     Fixed(Duration),
@@ -35,6 +36,13 @@ pub enum Delay {
         /// The longest wait the policy will ask for.
         max: Duration,
     },
+    /// Uniform jitter from zero through the capped exponential ceiling.
+    FullJitter {
+        /// The first ceiling.
+        base: Duration,
+        /// The maximum ceiling.
+        max: Duration,
+    },
 }
 
 impl Delay {
@@ -51,6 +59,7 @@ impl Delay {
                     previous.map_or(base.saturating_mul(3), |last| last.saturating_mul(3));
                 between(base, ceiling, random).min(max)
             }
+            Self::FullJitter { .. } => unreachable!("full jitter uses independent ceiling state"),
         }
     }
 }
@@ -65,16 +74,31 @@ fn between(low: Duration, high: Duration, random: &mut impl FnMut() -> u64) -> D
     if ceiling <= floor {
         return low;
     }
-    let offset = u128::from(random()) % (ceiling - floor + 1);
+    // Split the product to avoid overflowing u128 for Duration's 94-bit range.
+    // Multiply-high scaling avoids remainder bias. For ranges wider than the
+    // source, at most 2^64 distinct points are reachable; preserve the upper
+    // endpoint explicitly (the lower endpoint already maps exactly).
+    let width = ceiling - floor + 1;
+    let draw = u128::from(random());
+    let offset = if draw == u128::from(u64::MAX) {
+        width - 1
+    } else {
+        (width >> 64) * draw + (((width & u128::from(u64::MAX)) * draw) >> 64)
+    };
     from_nanos(floor + offset)
 }
 
 /// Builds a duration from nanoseconds, clamping a count that will not fit.
 fn from_nanos(nanos: u128) -> Duration {
-    Duration::from_nanos(u64::try_from(nanos).unwrap_or(u64::MAX))
+    let nanos = nanos.min(Duration::MAX.as_nanos());
+    Duration::new(
+        u64::try_from(nanos / 1_000_000_000).expect("clamped seconds"),
+        u32::try_from(nanos % 1_000_000_000).expect("subsecond nanos"),
+    )
 }
 
-/// Calls an observer, discarding a panic so it cannot affect the retry.
+/// Isolates ordinary unwinding observer panics, not abort builds or panicking
+/// payload destructors.
 fn observe(on_retry: &mut impl FnMut(u32, Duration), attempt: u32, wait: Duration) {
     let _ = panic::catch_unwind(AssertUnwindSafe(|| on_retry(attempt, wait)));
 }
@@ -83,13 +107,115 @@ fn observe(on_retry: &mut impl FnMut(u32, Duration), attempt: u32, wait: Duratio
 /// elapsed budget.
 ///
 /// The policy holds no state, no clock and no random source, so it is `Copy` and
-/// cheap to clone. [`RetryPolicy::run`] and [`RetryPolicy::run_async`] take the
-/// operation, a predicate, a random source and a sleeper per call.
+/// cheap to clone. [`RetryPolicy::run_simple`] supplies deterministic defaults;
+/// injected runners take the operation, decisions, and effects per call.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[must_use]
 pub struct RetryPolicy {
     max_attempts: u32,
     delay: Delay,
     budget: Option<Duration>,
+}
+
+/// Reusable backoff state, independent of any server-specified minimum wait.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[must_use]
+pub struct DelaySequence {
+    delay: Delay,
+    previous: Option<Duration>,
+}
+
+impl DelaySequence {
+    /// Computes the next delay, consulting the source only for jitter.
+    pub fn next_delay(&mut self, mut random: impl FnMut() -> u64) -> Duration {
+        if let Delay::FullJitter { base, max } = self.delay {
+            let ceiling = self
+                .previous
+                .map_or(base, |last| last.saturating_mul(2))
+                .min(max);
+            self.previous = Some(ceiling);
+            between(Duration::ZERO, ceiling, &mut random)
+        } else {
+            let wait = self.delay.wait(self.previous, &mut random);
+            self.previous = Some(wait);
+            wait
+        }
+    }
+}
+
+/// Per-failure decision, subordinate to the attempt cap and elapsed budget.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+#[must_use]
+pub enum RetryDecision {
+    /// Return this error immediately.
+    Stop,
+    /// Use the computed policy delay.
+    Retry,
+    /// Wait at least this long, without changing the backoff state.
+    RetryAfter(Duration),
+}
+
+/// The outcome and number of attempts of an execution.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+#[must_use]
+pub struct RetryReport<T> {
+    /// The operation's final outcome, returned intact.
+    pub outcome: T,
+    /// Number of started attempts, including the first.
+    pub attempts: u32,
+}
+
+/// Per-call effects. Defaults to thread sleeping, no observer, and a zero draw.
+///
+/// The default random source is deterministic, intended for fixed/exponential
+/// schedules. Supply a uniform source with [`Self::with_random`] for jitter.
+#[derive(Clone, Debug)]
+#[must_use]
+pub struct RetryOptions<R = fn() -> u64, S = fn(Duration), O = fn(u32, Duration)> {
+    random: R,
+    sleep: S,
+    observer: O,
+}
+
+impl Default for RetryOptions {
+    fn default() -> Self {
+        Self {
+            random: || 0,
+            sleep: thread::sleep,
+            observer: |_, _| {},
+        }
+    }
+}
+
+impl<R, S, O> RetryOptions<R, S, O> {
+    /// Replaces the random source.
+    pub fn with_random<N>(self, random: N) -> RetryOptions<N, S, O> {
+        RetryOptions {
+            random,
+            sleep: self.sleep,
+            observer: self.observer,
+        }
+    }
+
+    /// Replaces the sleeper (which may return a future for async runs).
+    pub fn with_sleeper<N>(self, sleep: N) -> RetryOptions<R, N, O> {
+        RetryOptions {
+            random: self.random,
+            sleep,
+            observer: self.observer,
+        }
+    }
+
+    /// Replaces the retry observer.
+    pub fn with_observer<N>(self, observer: N) -> RetryOptions<R, S, N> {
+        RetryOptions {
+            random: self.random,
+            sleep: self.sleep,
+            observer,
+        }
+    }
 }
 
 // The same decision state drives synchronous and asynchronous executions.
@@ -97,7 +223,7 @@ struct Cursor {
     policy: RetryPolicy,
     started: Instant,
     attempts: u32,
-    previous: Option<Duration>,
+    delays: DelaySequence,
 }
 
 impl Cursor {
@@ -106,7 +232,7 @@ impl Cursor {
             policy,
             started: Instant::now(),
             attempts: 0,
-            previous: None,
+            delays: policy.delays(),
         }
     }
 
@@ -127,25 +253,60 @@ impl Cursor {
         if self.attempts >= self.policy.max_attempts || !retry_if(error) || self.spent() {
             return None;
         }
-        let wait = self.policy.delay.wait(self.previous, random);
-        self.previous = Some(wait);
-        Some(wait)
+        let wait = self.delays.next_delay(random);
+        self.fits(wait).then_some(wait)
+    }
+
+    fn fits(&self, wait: Duration) -> bool {
+        self.policy
+            .budget
+            .is_none_or(|budget| self.started.elapsed().saturating_add(wait) < budget)
+    }
+
+    fn decide<E>(
+        &mut self,
+        error: &E,
+        decision: &mut impl FnMut(&E, u32, Duration) -> RetryDecision,
+        random: &mut impl FnMut() -> u64,
+    ) -> Option<Duration> {
+        if self.attempts >= self.policy.max_attempts || self.spent() {
+            return None;
+        }
+        let delay = self.delays.next_delay(random);
+        let wait = match decision(error, self.attempts, delay) {
+            RetryDecision::Stop => return None,
+            RetryDecision::Retry => delay,
+            RetryDecision::RetryAfter(minimum) => delay.max(minimum),
+        };
+        self.fits(wait).then_some(wait)
     }
 }
 
 /// A policy was built with a value that cannot be used.
-///
-/// The only case is an attempt cap of `0`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct InvalidPolicy;
+#[non_exhaustive]
+pub enum RetryPolicyError {
+    /// An execution must allow its initial attempt.
+    ZeroAttempts,
+    /// A capped schedule cannot have a maximum below its base.
+    MaxBelowBase {
+        /// Configured base.
+        base: Duration,
+        /// Configured maximum.
+        max: Duration,
+    },
+}
 
-impl fmt::Display for InvalidPolicy {
+impl fmt::Display for RetryPolicyError {
     fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
-        output.write_str("retry policy needs at least one attempt")
+        match self {
+            Self::ZeroAttempts => output.write_str("retry policy needs at least one attempt"),
+            Self::MaxBelowBase { .. } => output.write_str("retry maximum must not be below base"),
+        }
     }
 }
 
-impl Error for InvalidPolicy {}
+impl Error for RetryPolicyError {}
 
 impl RetryPolicy {
     /// Builds a policy that makes at most `max_attempts` attempts, counting the
@@ -155,17 +316,167 @@ impl RetryPolicy {
     ///
     /// # Errors
     ///
-    /// Returns [`InvalidPolicy`] when `max_attempts` is `0`. That is a
-    /// configuration error, not a panic.
-    pub fn new(max_attempts: u32, delay: Delay) -> Result<Self, InvalidPolicy> {
+    /// Returns [`RetryPolicyError`] for zero attempts or a maximum below base.
+    pub fn new(max_attempts: u32, delay: Delay) -> Result<Self, RetryPolicyError> {
         if max_attempts == 0 {
-            return Err(InvalidPolicy);
+            return Err(RetryPolicyError::ZeroAttempts);
+        }
+        match delay {
+            Delay::Exponential { base, max }
+            | Delay::JitteredExponential { base, max }
+            | Delay::FullJitter { base, max }
+                if max < base =>
+            {
+                return Err(RetryPolicyError::MaxBelowBase { base, max });
+            }
+            _ => {}
         }
         Ok(Self {
             max_attempts,
             delay,
             budget: None,
         })
+    }
+
+    /// Starts independent backoff state for this validated policy.
+    pub fn delays(&self) -> DelaySequence {
+        DelaySequence {
+            delay: self.delay,
+            previous: None,
+        }
+    }
+
+    /// Short synchronous entry point with thread sleeping and no observer.
+    ///
+    /// Uses the lowest jitter draw deterministically. For randomized jitter,
+    /// use the injected runners instead.
+    ///
+    /// # Errors
+    /// Returns the operation's final error unchanged.
+    pub fn run_simple<T, E>(
+        &self,
+        operation: impl FnMut() -> Result<T, E>,
+        retry_if: impl FnMut(&E) -> bool,
+    ) -> Result<T, E> {
+        self.run(operation, retry_if, || 0)
+    }
+
+    /// Runs with named effects and reports the final outcome and attempt count.
+    pub fn run_report<T, E, R, S, O>(
+        &self,
+        operation: impl FnMut() -> Result<T, E>,
+        decision: impl FnMut(&E, u32, Duration) -> RetryDecision,
+        options: RetryOptions<R, S, O>,
+    ) -> RetryReport<Result<T, E>>
+    where
+        R: FnMut() -> u64,
+        S: FnMut(Duration),
+        O: FnMut(u32, Duration),
+    {
+        self.run_with_decision(
+            operation,
+            decision,
+            options.random,
+            options.sleep,
+            options.observer,
+        )
+    }
+
+    /// Async counterpart of [`Self::run_report`], with a future-returning sleeper.
+    pub async fn run_async_report<T, E, R, S, O, Attempt, Waiting>(
+        &self,
+        operation: impl FnMut() -> Attempt,
+        decision: impl FnMut(&E, u32, Duration) -> RetryDecision,
+        options: RetryOptions<R, S, O>,
+    ) -> RetryReport<Result<T, E>>
+    where
+        R: FnMut() -> u64,
+        S: FnMut(Duration) -> Waiting,
+        O: FnMut(u32, Duration),
+        Attempt: Future<Output = Result<T, E>>,
+        Waiting: Future<Output = ()>,
+    {
+        self.run_async_with_decision(
+            operation,
+            decision,
+            options.random,
+            options.sleep,
+            options.observer,
+        )
+        .await
+    }
+
+    /// Runs with injected effects and a per-error decision, reporting attempts.
+    ///
+    /// The hook receives the borrowed error, failed 1-based attempt, and policy
+    /// delay. Server minimums do not feed back into backoff state. Observers
+    /// isolate ordinary unwinding panics, not aborts or panicking destructors.
+    pub fn run_with_decision<T, E>(
+        &self,
+        mut operation: impl FnMut() -> Result<T, E>,
+        mut decision: impl FnMut(&E, u32, Duration) -> RetryDecision,
+        mut random: impl FnMut() -> u64,
+        mut sleep: impl FnMut(Duration),
+        mut observer: impl FnMut(u32, Duration),
+    ) -> RetryReport<Result<T, E>> {
+        let mut cursor = Cursor::new(*self);
+        let outcome = loop {
+            cursor.start_attempt();
+            match operation() {
+                Ok(value) => break Ok(value),
+                Err(error) => {
+                    let Some(wait) = cursor.decide(&error, &mut decision, &mut random) else {
+                        break Err(error);
+                    };
+                    observe(&mut observer, cursor.attempts, wait);
+                    sleep(wait);
+                    if cursor.spent() {
+                        break Err(error);
+                    }
+                }
+            }
+        };
+        RetryReport {
+            outcome,
+            attempts: cursor.attempts,
+        }
+    }
+
+    /// Async decision runner with the same rules as [`Self::run_with_decision`].
+    /// Dropping the future cancels waiting; no work is spawned.
+    pub async fn run_async_with_decision<T, E, Attempt, Waiting>(
+        &self,
+        mut operation: impl FnMut() -> Attempt,
+        mut decision: impl FnMut(&E, u32, Duration) -> RetryDecision,
+        mut random: impl FnMut() -> u64,
+        mut sleep: impl FnMut(Duration) -> Waiting,
+        mut observer: impl FnMut(u32, Duration),
+    ) -> RetryReport<Result<T, E>>
+    where
+        Attempt: Future<Output = Result<T, E>>,
+        Waiting: Future<Output = ()>,
+    {
+        let mut cursor = Cursor::new(*self);
+        let outcome = loop {
+            cursor.start_attempt();
+            match operation().await {
+                Ok(value) => break Ok(value),
+                Err(error) => {
+                    let Some(wait) = cursor.decide(&error, &mut decision, &mut random) else {
+                        break Err(error);
+                    };
+                    observe(&mut observer, cursor.attempts, wait);
+                    sleep(wait).await;
+                    if cursor.spent() {
+                        break Err(error);
+                    }
+                }
+            }
+        };
+        RetryReport {
+            outcome,
+            attempts: cursor.attempts,
+        }
     }
 
     /// Sets an elapsed-time budget, measured from the start of a run.
@@ -179,7 +490,6 @@ impl RetryPolicy {
     /// Once the budget is gone the policy returns the last error instead of
     /// starting another attempt or scheduling another wait. It never cancels a
     /// wait or an attempt already in flight.
-    #[must_use]
     pub const fn with_budget(mut self, budget: Duration) -> Self {
         self.budget = Some(budget);
         self
@@ -191,9 +501,9 @@ impl RetryPolicy {
     /// returns `false`, or the attempt cap or elapsed budget is spent, the
     /// operation's last error is returned unchanged rather than wrapped.
     ///
-    /// `random` is consulted only by [`Delay::JitteredExponential`], once per
+    /// `random` is consulted only by jittered schedules, once per
     /// wait. The returned `u64` is treated as uniform over `0..=u64::MAX` and
-    /// reduced by remainder into the chosen range, so a caller cannot shape the
+    /// scaled into the chosen range, so a caller cannot shape the
     /// distribution beyond choosing the source. A fixed or exponential policy
     /// ignores the value entirely and never calls the closure, but the argument is
     /// still required so the signature does not depend on the delay shape.
@@ -222,7 +532,8 @@ impl RetryPolicy {
     /// so it is not called for a successful attempt, a refused error, or the
     /// final attempt.
     ///
-    /// A panic from `on_retry` is caught and discarded; it does not change the
+    /// An ordinary unwinding panic (not aborts or panicking payload destructors)
+    /// from `on_retry` is caught and discarded; it does not change the
     /// result and does not stop the retry.
     ///
     /// # Errors
@@ -263,7 +574,8 @@ impl RetryPolicy {
     /// the first try is `1`, and the wait about to start. It is called before
     /// the sleeper, and only when another attempt will follow.
     ///
-    /// A panic from `on_retry` is caught and discarded; it does not change the
+    /// An ordinary unwinding panic (not aborts or panicking payload destructors)
+    /// from `on_retry` is caught and discarded; it does not change the
     /// result, skip the wait, or stop the retry.
     ///
     /// # Errors
@@ -337,7 +649,8 @@ impl RetryPolicy {
     /// the first try is `1`, and the wait about to start. It is called before
     /// the sleeper future is created, and only when another attempt will follow.
     ///
-    /// A panic from `on_retry` is caught and discarded; it does not change the
+    /// An ordinary unwinding panic (not aborts or panicking payload destructors)
+    /// from `on_retry` is caught and discarded; it does not change the
     /// result, skip the wait, or stop the retry.
     ///
     /// # Errors
@@ -380,6 +693,7 @@ impl RetryPolicy {
     /// after every retry wait and before considering the next attempt.
     ///
     /// A checkpoint can yield to an enclosing cancellation or deadline race.
+    /// This is a supported advanced API for sibling and custom runners.
     /// It is not called before the first attempt, and a pending checkpoint is
     /// dropped when the returned future is dropped.
     ///
@@ -462,7 +776,7 @@ mod tests {
         time::Duration,
     };
 
-    use super::{Delay, InvalidPolicy, RetryPolicy};
+    use super::{Delay, RetryPolicy, RetryPolicyError};
 
     const ONE_MS: Duration = Duration::from_millis(1);
 
@@ -478,7 +792,7 @@ mod tests {
     fn zero_attempts_is_rejected_by_the_constructor() {
         assert_eq!(
             RetryPolicy::new(0, Delay::Fixed(ONE_MS)),
-            Err(InvalidPolicy)
+            Err(RetryPolicyError::ZeroAttempts)
         );
         assert!(RetryPolicy::new(1, Delay::Fixed(ONE_MS)).is_ok());
     }
