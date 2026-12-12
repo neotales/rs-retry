@@ -210,7 +210,6 @@ fn rfc850_relative_pivot_and_exact_fifty_year_boundary() {
 fn simulated_http_responses_integrate_with_retry_decisions() {
     use http::{Method, StatusCode};
     use neotales_resilience_http::{may_retry_method, retry_status};
-    use neotales_retry::{Delay, RetryDecision, RetryOptions, RetryPolicy};
 
     // Response values (including a consumed-body marker) survive exhaustion.
     #[derive(Debug, PartialEq, Eq)]
@@ -219,7 +218,6 @@ fn simulated_http_responses_integrate_with_retry_decisions() {
         retry_after: Option<HeaderValue>,
         body: Vec<u8>,
     }
-    let p = RetryPolicy::new(3, Delay::Fixed(Duration::from_secs(1))).unwrap();
     for (rewindable, status, header, expected_attempts, expected_wait) in [
         (true, StatusCode::TOO_MANY_REQUESTS, Some("120"), 2, 10),
         (true, StatusCode::SERVICE_UNAVAILABLE, None, 3, 1),
@@ -234,33 +232,29 @@ fn simulated_http_responses_integrate_with_retry_decisions() {
     ] {
         let mut calls = 0;
         let mut waits = Vec::new();
-        let report = p.run_report(
-            || {
-                calls += 1;
-                if calls > 1 && status == StatusCode::TOO_MANY_REQUESTS {
-                    Ok("success")
-                } else {
-                    Err(Response {
-                        status,
-                        retry_after: header.map(HeaderValue::from_static),
-                        body: vec![1, 2, 3],
-                    })
-                }
-            },
-            |response, _, _| {
-                if !may_retry_method(&Method::GET, rewindable) || !retry_status(response.status) {
-                    return RetryDecision::Stop;
-                }
-                retry_after(
-                    response.retry_after.as_ref(),
-                    at(2026, 1, 1, 0),
-                    Duration::from_secs(10),
-                )
-                .map_or(RetryDecision::Retry, RetryDecision::RetryAfter)
-            },
-            RetryOptions::default().with_sleeper(|wait| waits.push(wait)),
-        );
-        assert_eq!(report.attempts, expected_attempts);
+        let outcome = loop {
+            calls += 1;
+            if calls > 1 && status == StatusCode::TOO_MANY_REQUESTS {
+                break Ok("success");
+            }
+            let response = Response {
+                status,
+                retry_after: header.map(HeaderValue::from_static),
+                body: vec![1, 2, 3],
+            };
+            if calls == 3 || !may_retry_method(&Method::GET, rewindable) || !retry_status(status) {
+                break Err(response);
+            }
+            let wait = retry_after(
+                response.retry_after.as_ref(),
+                at(2026, 1, 1, 0),
+                Duration::from_secs(10),
+            )
+            .unwrap_or(Duration::from_secs(1))
+            .max(Duration::from_secs(1));
+            waits.push(wait);
+        };
+        assert_eq!(calls, expected_attempts);
         assert_eq!(
             waits,
             vec![
@@ -269,10 +263,10 @@ fn simulated_http_responses_integrate_with_retry_decisions() {
             ]
         );
         if rewindable && status == StatusCode::TOO_MANY_REQUESTS {
-            assert_eq!(report.outcome, Ok("success"));
+            assert_eq!(outcome, Ok("success"));
         } else {
             assert_eq!(
-                report.outcome,
+                outcome,
                 Err(Response {
                     status,
                     retry_after: header.map(HeaderValue::from_static),

@@ -92,6 +92,8 @@ impl RateLimiter {
     /// A window that allows `limit` acquisitions, then rejects until `window` elapses.
     ///
     /// A limit of zero rejects every call. The clock is [`crate::SystemClock`].
+    /// The next window begins at the first call after the previous window
+    /// elapses, not on an epoch-aligned grid.
     ///
     /// # Errors
     ///
@@ -177,11 +179,21 @@ fn refill_bucket(
     if intervals == 0 {
         return;
     }
-    let steps = u32::try_from(intervals).unwrap_or(u32::MAX);
-    let added = steps.saturating_mul(refill);
+    let added = u32::try_from(
+        u128::from(refill)
+            .saturating_mul(intervals)
+            .min(u128::from(capacity)),
+    )
+    .expect("clamped to capacity");
     state.tokens = state.tokens.saturating_add(added).min(capacity);
-    let advanced = every.saturating_mul(steps);
-    state.updated = state.updated.checked_add(advanced).unwrap_or(now);
+    let remainder = elapsed.as_nanos() % every.as_nanos();
+    let remainder = Duration::new(
+        u64::try_from(remainder / 1_000_000_000).expect("duration seconds fit"),
+        u32::try_from(remainder % 1_000_000_000).expect("subsecond nanos fit"),
+    );
+    state.updated = now
+        .checked_sub(remainder)
+        .expect("remainder is within elapsed time");
 }
 
 fn take_window(state: &mut LimitState, now: Instant, limit: u32, window: Duration) -> bool {

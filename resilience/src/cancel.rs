@@ -3,10 +3,12 @@
 use std::{
     cell::Cell,
     fmt,
+    panic::{AssertUnwindSafe, catch_unwind},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
+    task::Waker,
     time::Instant,
 };
 
@@ -19,7 +21,16 @@ use crate::clock::Clock;
 #[derive(Default)]
 pub struct Cancellation {
     flag: AtomicBool,
-    listeners: Mutex<Vec<Arc<dyn Fn() + Send + Sync>>>,
+    listeners: Mutex<Listeners>,
+}
+
+type Listener = Arc<dyn Fn() + Send + Sync>;
+
+#[derive(Default)]
+struct Listeners {
+    slots: Vec<Option<(u64, Listener)>>,
+    free: Vec<usize>,
+    generation: u64,
 }
 
 impl Cancellation {
@@ -28,19 +39,25 @@ impl Cancellation {
     pub const fn new() -> Self {
         Self {
             flag: AtomicBool::new(false),
-            listeners: Mutex::new(Vec::new()),
+            listeners: Mutex::new(Listeners {
+                slots: Vec::new(),
+                free: Vec::new(),
+                generation: 0,
+            }),
         }
     }
 
     /// Requests cancellation. In-flight work observes this on its next check.
+    /// Listeners run outside the registry lock; an unwinding listener panic is
+    /// contained so remaining listeners are still notified.
     pub fn cancel(&self) {
         let listeners = {
             let mut listeners = crate::sync_util::lock(&self.listeners);
             self.flag.store(true, Ordering::Release);
-            std::mem::take(&mut *listeners)
+            std::mem::take(&mut *listeners).slots
         };
-        for listener in listeners {
-            listener();
+        for (_, listener) in listeners.into_iter().flatten() {
+            let _ = catch_unwind(AssertUnwindSafe(move || listener()));
         }
     }
 
@@ -48,6 +65,171 @@ impl Cancellation {
     #[must_use]
     pub fn is_cancelled(&self) -> bool {
         self.flag.load(Ordering::Acquire)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // Private listener/slab lifecycle is not reachable through public APIs.
+    use super::*;
+    use std::future::Future;
+    use std::sync::atomic::AtomicUsize;
+    use std::task::Wake;
+
+    struct ReenterOnDrop {
+        cancel: Arc<Cancellation>,
+        dropped: Arc<AtomicUsize>,
+    }
+    impl Drop for ReenterOnDrop {
+        fn drop(&mut self) {
+            assert!(self.cancel.is_cancelled());
+            // try_lock gives a deterministic failure instead of hanging if Drop
+            // ever runs under the registry mutex again.
+            assert!(self.cancel.listeners.try_lock().is_ok());
+            assert!(self.cancel.listen(Arc::new(|| {})).is_none());
+            self.dropped.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn already_cancelled_listener_is_destroyed_outside_registry_lock() {
+        let cancel = Arc::new(Cancellation::new());
+        cancel.cancel();
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let object = ReenterOnDrop {
+            cancel: cancel.clone(),
+            dropped: dropped.clone(),
+        };
+        assert!(
+            cancel
+                .listen(Arc::new(move || {
+                    let _ = &object;
+                }))
+                .is_none()
+        );
+        assert_eq!(dropped.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn panicking_listener_does_not_skip_others_and_cancel_releases_all_capacity() {
+        let cancel = Cancellation::new();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let panic = cancel
+            .listen(Arc::new(|| panic!("injected listener panic")))
+            .unwrap();
+        let counter = calls.clone();
+        let listener: Listener = Arc::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        });
+        let weak = Arc::downgrade(&listener);
+        let next = cancel.listen(listener).unwrap();
+        cancel.cancel();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(weak.upgrade().is_none());
+        let listeners = crate::sync_util::lock(&cancel.listeners);
+        assert_eq!(listeners.slots.capacity(), 0);
+        assert_eq!(listeners.free.capacity(), 0);
+        drop(listeners);
+        drop((panic, next)); // stale registrations after draining are harmless.
+        cancel.cancel();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    struct ReentrantWake(Arc<Cancellation>);
+    impl Wake for ReentrantWake {
+        fn wake(self: Arc<Self>) {
+            assert!(self.0.listeners.try_lock().is_ok());
+        }
+    }
+    impl Drop for ReentrantWake {
+        fn drop(&mut self) {
+            assert!(self.0.listeners.try_lock().is_ok());
+        }
+    }
+    #[test]
+    fn stable_waker_reuses_registration_replacement_and_drop_release_weak_refs() {
+        let cancel = Arc::new(Cancellation::new());
+        let first = Arc::new(ReentrantWake(cancel.clone()));
+        let weak = Arc::downgrade(&first);
+        let waker = Waker::from(first);
+        let mut registration = WakerRegistration::default();
+        registration.update(&cancel, &waker);
+        let generation = crate::sync_util::lock(&cancel.listeners).generation;
+        for _ in 0..10_000 {
+            registration.update(&cancel, &waker);
+        }
+        assert_eq!(
+            crate::sync_util::lock(&cancel.listeners).generation,
+            generation
+        );
+        drop(waker);
+        registration.update(&cancel, Waker::noop());
+        assert!(weak.upgrade().is_none()); // last Waker Drop reentered successfully.
+        drop(registration);
+        assert!(
+            crate::sync_util::lock(&cancel.listeners)
+                .slots
+                .iter()
+                .all(Option::is_none)
+        );
+    }
+
+    #[test]
+    fn churn_reuses_one_slot_instead_of_growing_or_scanning_history() {
+        let cancel = Cancellation::new();
+        for _ in 0..10_000 {
+            let registration = cancel.listen(Arc::new(|| {})).unwrap();
+            assert_eq!(registration.index, 0);
+            drop(registration);
+        }
+        let listeners = crate::sync_util::lock(&cancel.listeners);
+        assert_eq!(listeners.slots.len(), 1);
+        assert_eq!(listeners.free, [0]);
+    }
+
+    #[test]
+    fn bulkhead_uncontended_fast_path_and_no_cancel_skip_registration() {
+        let cancel = Cancellation::new();
+        let bulkhead = crate::Bulkhead::new(1, 2);
+        let mut cx = std::task::Context::from_waker(Waker::noop());
+        let mut fast = bulkhead.acquire_async_with(&cancel);
+        assert!(std::pin::Pin::new(&mut fast).poll(&mut cx).is_ready());
+        assert_eq!(crate::sync_util::lock(&cancel.listeners).generation, 0);
+        // No shared NEVER token exists; unrelated cancelless queues own only tickets.
+        let held = bulkhead.try_acquire().unwrap();
+        let mut queued = bulkhead.acquire_async();
+        assert!(std::pin::Pin::new(&mut queued).poll(&mut cx).is_pending());
+        assert_eq!(crate::sync_util::lock(&cancel.listeners).generation, 0);
+        drop((queued, held));
+    }
+
+    #[test]
+    fn default_pipeline_queued_bulkheads_never_register_on_shared_never_token() {
+        let exec = crate::Exec::new();
+        let baseline = crate::sync_util::lock(&exec.cancellation_flag().listeners).generation;
+        let bulkhead = crate::Bulkhead::new(1, 1);
+        let held = bulkhead.try_acquire().unwrap();
+        let pipeline = crate::Pipeline::<(), ()>::new([crate::Policy::bulkhead(bulkhead)]);
+        let mut future = Box::pin(pipeline.execute_async(
+            |_| std::future::ready(Ok(())),
+            &exec,
+            |_| crate::Class::Handled,
+            |_| {},
+            || 0,
+            |_| std::future::ready(()),
+        ));
+        assert!(
+            future
+                .as_mut()
+                .poll(&mut std::task::Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        assert_eq!(
+            crate::sync_util::lock(&exec.cancellation_flag().listeners).generation,
+            baseline
+        );
+        drop(future);
+        drop(held);
     }
 }
 
@@ -61,27 +243,89 @@ impl fmt::Debug for Cancellation {
 
 impl Cancellation {
     pub(crate) fn listen(&self, listener: Arc<dyn Fn() + Send + Sync>) -> Option<Registration<'_>> {
-        let mut listeners = crate::sync_util::lock(&self.listeners);
         if self.is_cancelled() {
             return None;
         }
-        listeners.push(Arc::clone(&listener));
+        let mut listeners = crate::sync_util::lock(&self.listeners);
+        if self.is_cancelled() {
+            drop(listeners);
+            return None;
+        }
+        listeners.generation = listeners
+            .generation
+            .checked_add(1)
+            .expect("listener generation exhausted");
+        let generation = listeners.generation;
+        let index = if let Some(index) = listeners.free.pop() {
+            listeners.slots[index] = Some((generation, listener));
+            index
+        } else {
+            let index = listeners.slots.len();
+            listeners.slots.push(Some((generation, listener)));
+            index
+        };
         Some(Registration {
             cancellation: self,
-            listener,
+            index,
+            generation,
         })
     }
 }
 
 pub(crate) struct Registration<'a> {
     cancellation: &'a Cancellation,
-    listener: Arc<dyn Fn() + Send + Sync>,
+    index: usize,
+    generation: u64,
 }
 
 impl Drop for Registration<'_> {
     fn drop(&mut self) {
-        crate::sync_util::lock(&self.cancellation.listeners)
-            .retain(|listener| !Arc::ptr_eq(listener, &self.listener));
+        let removed = {
+            let mut listeners = crate::sync_util::lock(&self.cancellation.listeners);
+            if listeners
+                .slots
+                .get(self.index)
+                .and_then(Option::as_ref)
+                .is_some_and(|(generation, _)| *generation == self.generation)
+            {
+                let removed = listeners.slots[self.index].take();
+                listeners.free.push(self.index);
+                removed
+            } else {
+                None
+            }
+        };
+        drop(removed);
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct WakerRegistration<'a> {
+    registration: Option<Registration<'a>>,
+    waker: Option<Waker>,
+}
+
+impl<'a> WakerRegistration<'a> {
+    pub(crate) fn update(&mut self, cancel: &'a Cancellation, waker: &Waker) {
+        self.update_with(cancel, waker, || {});
+    }
+
+    pub(crate) fn update_with(
+        &mut self,
+        cancel: &'a Cancellation,
+        waker: &Waker,
+        before_wake: impl Fn() + Send + Sync + 'static,
+    ) {
+        if self.waker.as_ref().is_some_and(|old| old.will_wake(waker)) {
+            return;
+        }
+        let wake = waker.clone();
+        let registration = cancel.listen(Arc::new(move || {
+            before_wake();
+            wake.wake_by_ref();
+        }));
+        self.registration = registration;
+        self.waker = Some(waker.clone());
     }
 }
 

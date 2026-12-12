@@ -14,18 +14,19 @@ mod pipeline;
 mod send_retry;
 mod sync_util;
 
-pub use breaker::{BreakerState, CircuitBreaker};
-pub use bulkhead::{Bulkhead, Permit};
+pub use breaker::{BreakerPermit, BreakerRejected, BreakerState, CircuitBreaker};
+pub use bulkhead::{Bulkhead, BulkheadAcquire, BulkheadAcquireError, Permit};
 pub use cancel::{CancelFlag, Cancellation};
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use gcra::{
-    GcraRateLimiter, InMemoryRateLimitStore, ManualWallClock, Quota, RateLimit, RateLimitError,
-    RateLimitSleeper, RateLimitStore, RateLimitStoreError, StoreFuture, SystemWallClock,
-    TooManyAttempts, WallClock, YieldSleeper,
+    CasRetryPolicy, GcraLimit, GcraRateLimiter, InMemoryRateLimitStore, InMemoryStoreLimits,
+    ManualWallClock, Quota, RateLimitDecision, RateLimitError, RateLimitSleeper, RateLimitStore,
+    RateLimitStoreError, RollbackFailure, SequentialCause, SequentialDecision, StoreFuture,
+    SystemWallClock, TooManyAttempts, WallClock, YieldSleeper,
 };
 pub use invalid::InvalidPolicy;
 pub use limit::RateLimiter;
-pub use neotales_retry::{Delay, RetryPolicy};
+pub use neotales_retry::{Delay, RetryPolicy, RetryPolicyError};
 pub use outcome::{Class, Classified, Event, Outcome, OutcomeKind, Reason};
 pub use pipeline::{Exec, Pipeline, Policy};
 pub use send_retry::{RetryOutcome, execute_idempotent_retry};

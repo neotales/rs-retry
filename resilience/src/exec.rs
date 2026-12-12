@@ -15,7 +15,7 @@ type AttemptFut<'a, T, E> = Pin<Box<dyn Future<Output = Outcome<T, E>> + 'a>>;
 type DelayFut<'a> = Pin<Box<dyn Future<Output = ()> + 'a>>;
 
 use crate::{
-    breaker::{Admit, CircuitBreaker, transition_reason},
+    breaker::{BreakerPermit, CircuitBreaker},
     bulkhead::Bulkhead,
     cancel::{CancelFlag, Cancellation},
     clock::Clock,
@@ -56,6 +56,7 @@ where
         attempts: Cell::new(0),
         last_kind: Cell::new(OutcomeKind::Failure),
         idempotent: exec.is_idempotent(),
+        bulkhead_cancellation: exec.cancellation_option(),
         cancellation,
         clock: exec.clock_ref(),
         deadlines: RefCell::new(Vec::new()),
@@ -75,6 +76,7 @@ struct SyncFrame<'a, Make, C, O, R, S> {
     attempts: Cell<u32>,
     last_kind: Cell<OutcomeKind>,
     idempotent: bool,
+    bulkhead_cancellation: Option<&'a Cancellation>,
     cancellation: &'a Cancellation,
     clock: &'a dyn Clock,
     deadlines: RefCell<Vec<Instant>>,
@@ -207,17 +209,14 @@ where
     R: FnMut() -> u64,
     S: FnMut(Duration),
 {
-    let before = breaker.state();
-    match breaker.admit() {
-        Admit::Rejected => rejected(Reason::BreakerOpen, frame.attempts.get()),
-        Admit::Allowed(mut guard) => {
+    match breaker.try_admit() {
+        Err(_) => rejected(Reason::BreakerOpen, frame.attempts.get()),
+        Ok(guard) => {
+            if guard.transition().is_some() {
+                emit_half_open(frame, frame.attempts.get());
+            }
             let outcome = dispatch_sync(policies, index + 1, frame);
-            finish_breaker(breaker, &mut guard, before, frame, outcome)
-        }
-        Admit::Probe(mut guard) => {
-            emit_half_open(frame, frame.attempts.get());
-            let outcome = dispatch_sync(policies, index + 1, frame);
-            finish_breaker(breaker, &mut guard, before, frame, outcome)
+            finish_breaker(guard, frame, outcome)
         }
     }
 }
@@ -235,7 +234,7 @@ where
     R: FnMut() -> u64,
     S: FnMut(Duration),
 {
-    let Some(_permit) = bulkhead.acquire(frame.cancellation) else {
+    let Some(_permit) = bulkhead.acquire_optional(frame.bulkhead_cancellation) else {
         return absent(frame);
     };
     dispatch_sync(policies, index + 1, frame)
@@ -313,6 +312,7 @@ where
         attempts: Cell::new(0),
         last_kind: Cell::new(OutcomeKind::Failure),
         idempotent: exec.is_idempotent(),
+        bulkhead_cancellation: exec.cancellation_option(),
         cancellation,
         clock: exec.clock_ref(),
         deadlines: RefCell::new(Vec::new()),
@@ -332,6 +332,7 @@ struct AsyncFrame<'a, Make, C, O, R, Sleep> {
     attempts: Cell<u32>,
     last_kind: Cell<OutcomeKind>,
     idempotent: bool,
+    bulkhead_cancellation: Option<&'a Cancellation>,
     cancellation: &'a Cancellation,
     clock: &'a dyn Clock,
     deadlines: RefCell<Vec<Instant>>,
@@ -474,17 +475,14 @@ where
     Sleep: FnMut(Duration) -> SleepFut,
     SleepFut: Future<Output = ()>,
 {
-    let before = breaker.state();
-    match breaker.admit() {
-        Admit::Rejected => rejected(Reason::BreakerOpen, frame.attempts.get()),
-        Admit::Allowed(mut guard) => {
+    match breaker.try_admit() {
+        Err(_) => rejected(Reason::BreakerOpen, frame.attempts.get()),
+        Ok(guard) => {
+            if guard.transition().is_some() {
+                emit_half_open_async(frame, frame.attempts.get());
+            }
             let outcome = dispatch_async(policies, index + 1, frame).await;
-            finish_breaker_async(breaker, &mut guard, before, frame, outcome)
-        }
-        Admit::Probe(mut guard) => {
-            emit_half_open_async(frame, frame.attempts.get());
-            let outcome = dispatch_async(policies, index + 1, frame).await;
-            finish_breaker_async(breaker, &mut guard, before, frame, outcome)
+            finish_breaker_async(guard, frame, outcome)
         }
     }
 }
@@ -504,7 +502,11 @@ where
     Sleep: FnMut(Duration) -> SleepFut,
     SleepFut: Future<Output = ()>,
 {
-    let Some(_permit) = bulkhead.acquire_async(frame.cancellation).await else {
+    let acquisition = match frame.bulkhead_cancellation {
+        Some(cancel) => bulkhead.acquire_async_with(cancel),
+        None => bulkhead.acquire_async(),
+    };
+    let Ok(_permit) = acquisition.await else {
         return absent_async(frame);
     };
     dispatch_async(policies, index + 1, frame).await
@@ -748,9 +750,7 @@ where
 }
 
 fn finish_breaker<T, E, Make, C, O, R, S>(
-    breaker: &CircuitBreaker,
-    guard: &mut crate::breaker::Guard,
-    before: crate::breaker::BreakerState,
+    guard: BreakerPermit,
     frame: &SyncFrame<'_, Make, C, O, R, S>,
     outcome: Outcome<T, E>,
 ) -> Outcome<T, E>
@@ -759,15 +759,13 @@ where
     O: FnMut(&Event),
 {
     let counts = handled(&frame.classifier, &outcome);
-    breaker.settle(guard, &outcome, counts);
-    note_transition(&frame.observer, before, breaker, outcome.attempt());
+    let transition = settle_breaker(guard, &outcome, counts);
+    note_transition(&frame.observer, transition, outcome.attempt());
     outcome
 }
 
 fn finish_breaker_async<T, E, Make, C, O, R, Sleep>(
-    breaker: &CircuitBreaker,
-    guard: &mut crate::breaker::Guard,
-    before: crate::breaker::BreakerState,
+    guard: BreakerPermit,
     frame: &AsyncFrame<'_, Make, C, O, R, Sleep>,
     outcome: Outcome<T, E>,
 ) -> Outcome<T, E>
@@ -776,18 +774,32 @@ where
     O: FnMut(&Event),
 {
     let counts = handled(&frame.classifier, &outcome);
-    breaker.settle(guard, &outcome, counts);
-    note_transition(&frame.observer, before, breaker, outcome.attempt());
+    let transition = settle_breaker(guard, &outcome, counts);
+    note_transition(&frame.observer, transition, outcome.attempt());
     outcome
+}
+
+fn settle_breaker<T, E>(
+    guard: BreakerPermit,
+    outcome: &Outcome<T, E>,
+    counts: bool,
+) -> Option<Reason> {
+    if matches!(outcome, Outcome::Success { .. }) {
+        guard.success()
+    } else if !matches!(outcome, Outcome::Cancelled { .. }) && counts {
+        guard.failure()
+    } else {
+        guard.ignore();
+        None
+    }
 }
 
 fn note_transition<O: FnMut(&Event)>(
     observer: &RefCell<O>,
-    before: crate::breaker::BreakerState,
-    breaker: &CircuitBreaker,
+    transition: Option<Reason>,
     attempt: u32,
 ) {
-    let Some(reason) = transition_reason(before, breaker.state()) else {
+    let Some(reason) = transition else {
         return;
     };
     let outcome = match reason {

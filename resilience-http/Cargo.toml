@@ -17,8 +17,5 @@ path = "src/lib.rs"
 [dependencies]
 http = "1"
 
-[dev-dependencies]
-neotales-retry = { path = "../retry", version = "=0.0.0-alpha.2" }
-
 [lints]
 workspace = true

@@ -4,6 +4,8 @@ use std::{error::Error, fmt};
 
 /// A policy was built with a value that cannot be used.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+#[must_use]
 pub enum InvalidPolicy {
     /// A circuit breaker threshold of zero would open before any call.
     ZeroThreshold,
@@ -11,6 +13,14 @@ pub enum InvalidPolicy {
     ZeroHedges,
     /// A zero rate-limit interval cannot refill or roll a window.
     ZeroInterval,
+    /// GCRA requires at least one cell.
+    ZeroGcraMax,
+    /// GCRA cannot represent rates finer than one nanosecond per cell.
+    GcraResolution,
+    /// GCRA span or conservative capacity horizon exceeds u64 nanoseconds.
+    GcraOutOfRange,
+    /// A CAS retry policy needs at least one attempt.
+    ZeroCasAttempts,
 }
 
 impl fmt::Display for InvalidPolicy {
@@ -19,6 +29,10 @@ impl fmt::Display for InvalidPolicy {
             Self::ZeroThreshold => "circuit breaker threshold must be at least one",
             Self::ZeroHedges => "hedge count must be at least one",
             Self::ZeroInterval => "rate limit interval must be non-zero",
+            Self::ZeroGcraMax => "GCRA maximum must be at least one",
+            Self::GcraResolution => "GCRA interval must be at least one nanosecond per cell",
+            Self::GcraOutOfRange => "GCRA span or capacity horizon exceeds u64 nanoseconds",
+            Self::ZeroCasAttempts => "CAS retry budget must be at least one attempt",
         };
         output.write_str(message)
     }

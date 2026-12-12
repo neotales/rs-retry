@@ -87,6 +87,10 @@ impl Exec<'_> {
         self.cancellation.unwrap_or(&NEVER)
     }
 
+    pub(crate) fn cancellation_option(&self) -> Option<&Cancellation> {
+        self.cancellation
+    }
+
     pub(crate) fn clock_ref(&self) -> &dyn Clock {
         self.clock.as_ref()
     }

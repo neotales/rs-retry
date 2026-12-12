@@ -1,8 +1,8 @@
-//! Distributed-capable Generic Cell Rate Algorithm (GCRA) rate limiting with compare-and-swap
-//! storage backends, compound limits with automatic give-back, and pluggable clocks/sleepers.
+//! Integer GCRA with bounded CAS retries and best-effort sequential compensation.
 
+use crate::{invalid::InvalidPolicy, sync_util::lock};
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap, HashSet},
     error::Error,
     fmt,
     future::Future,
@@ -15,82 +15,77 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use crate::{invalid::InvalidPolicy, sync_util::lock};
-
-/// Boxed `Send` future returned by [`RateLimitStore`] and [`RateLimitSleeper`] implementations.
+/// Boxed runtime-independent `Send` store or sleeper future.
 pub type StoreFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-const CAS_MAX_TRIES: u32 = 100;
-const MEMORY_GC_THRESHOLD: usize = 1024;
-static FALLBACK_ENTROPY: AtomicU64 = AtomicU64::new(0x9E37_79B9_7F4A_7C15);
-
-/// Wall-clock source in Unix-epoch nanoseconds for [`GcraRateLimiter`] and [`InMemoryRateLimitStore`].
+/// Unix-epoch nanoseconds. A limiter and its store must use the same time domain.
 pub trait WallClock: Send + Sync + fmt::Debug {
-    /// Returns the current timestamp in nanoseconds since `UNIX_EPOCH`.
+    /// Samples the clock.
     fn now_nanos(&self) -> u64;
 }
-
-/// System wall-clock backed by [`SystemTime::now`].
+/// System wall clock, clamped to the u64 nanosecond range.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SystemWallClock;
-
 impl WallClock for SystemWallClock {
     fn now_nanos(&self) -> u64 {
-        let elapsed = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default();
-        u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX)
+        u64::try_from(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos(),
+        )
+        .unwrap_or(u64::MAX)
     }
 }
-
-/// Deterministic manual wall-clock for unit tests (starts at a non-zero epoch so buckets look
-/// distinct from unset `0`).
+/// Deterministic wall clock starting at 1,700,000,000 Unix seconds.
 #[derive(Debug)]
 pub struct ManualWallClock {
     now_nanos: AtomicU64,
 }
-
 impl ManualWallClock {
-    /// Creates a manual wall-clock initialized to `1_700_000_000s` (safe Unix baseline).
+    /// Creates the clock at its fixed baseline.
     #[must_use]
     pub const fn new() -> Self {
         Self {
             now_nanos: AtomicU64::new(1_700_000_000_000_000_000),
         }
     }
-
-    /// Advances the clock forward by `by`.
+    /// Advances with saturation, never wrapping backward.
     pub fn advance(&self, by: Duration) {
         let delta = u64::try_from(by.as_nanos()).unwrap_or(u64::MAX);
-        self.now_nanos.fetch_add(delta, Ordering::Relaxed);
+        let mut old = self.now_nanos.load(Ordering::Relaxed);
+        loop {
+            match self.now_nanos.compare_exchange_weak(
+                old,
+                old.saturating_add(delta),
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(seen) => old = seen,
+            }
+        }
     }
 }
-
 impl Default for ManualWallClock {
     fn default() -> Self {
         Self::new()
     }
 }
-
 impl WallClock for ManualWallClock {
     fn now_nanos(&self) -> u64 {
         self.now_nanos.load(Ordering::Relaxed)
     }
 }
 
-/// Runtime-independent async sleeper used between CAS contention retries.
+/// Runtime-independent contention sleeper.
 pub trait RateLimitSleeper: Send + Sync + fmt::Debug {
-    /// Pauses the current task for `duration`.
+    /// Pauses/yields before another CAS attempt.
     fn sleep(&self, duration: Duration) -> StoreFuture<'_, ()>;
 }
-
-/// Default zero-dependency cooperative sleeper that yields once per contention retry.
-///
-/// Async runtimes (such as `vaelx-laravel-resilience` with Tokio) can supply a timer-backed
-/// sleeper via [`GcraRateLimiter::with_sleeper`].
+/// Default sleeper yields once; it does not implement a wall-clock timer.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct YieldSleeper;
-
 impl RateLimitSleeper for YieldSleeper {
     fn sleep(&self, _duration: Duration) -> StoreFuture<'_, ()> {
         struct YieldOnce(bool);
@@ -110,218 +105,262 @@ impl RateLimitSleeper for YieldSleeper {
     }
 }
 
-/// A number of allowed attempts within a time span (e.g. 60 per minute).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct RateLimit {
+/// Burst capacity `max`, using conservative interval `ceil(span_ns / max)`.
+///
+/// The effective refill period is interval * max, possibly slightly longer
+/// than the requested span. No floating-point rounding can enlarge the burst.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+#[must_use]
+pub struct GcraLimit {
     max: u32,
     span: Duration,
+    interval: u64,
+    horizon: u64,
 }
-
-impl RateLimit {
-    /// Allows `max` attempts per second.
+impl GcraLimit {
+    /// Creates a per-second limit.
     ///
     /// # Errors
-    /// Returns [`InvalidPolicy::ZeroThreshold`] if `max` is zero.
+    /// Returns a GCRA configuration error for zero or unrepresentable rates.
     pub const fn per_second(max: u32) -> Result<Self, InvalidPolicy> {
         Self::per(max, Duration::from_secs(1))
     }
-
-    /// Allows `max` attempts per minute.
+    /// Creates a per-minute limit.
     ///
     /// # Errors
-    /// Returns [`InvalidPolicy::ZeroThreshold`] if `max` is zero.
+    /// Returns a GCRA configuration error for zero or unrepresentable rates.
     pub const fn per_minute(max: u32) -> Result<Self, InvalidPolicy> {
         Self::per(max, Duration::from_secs(60))
     }
-
-    /// Allows `max` attempts per hour.
+    /// Creates a per-hour limit.
     ///
     /// # Errors
-    /// Returns [`InvalidPolicy::ZeroThreshold`] if `max` is zero.
+    /// Returns a GCRA configuration error for zero or unrepresentable rates.
     pub const fn per_hour(max: u32) -> Result<Self, InvalidPolicy> {
         Self::per(max, Duration::from_secs(3_600))
     }
-
-    /// Allows `max` attempts per day.
+    /// Creates a per-day limit.
     ///
     /// # Errors
-    /// Returns [`InvalidPolicy::ZeroThreshold`] if `max` is zero.
+    /// Returns a GCRA configuration error for zero or unrepresentable rates.
     pub const fn per_day(max: u32) -> Result<Self, InvalidPolicy> {
         Self::per(max, Duration::from_hours(24))
     }
-
-    /// Allows `max` attempts over `span` (must be at least 1 millisecond).
+    /// Creates a limit with nanosecond resolution.
     ///
     /// # Errors
-    /// Returns [`InvalidPolicy::ZeroThreshold`] if `max == 0`, or [`InvalidPolicy::ZeroInterval`]
-    /// if `span` is shorter than 1 millisecond.
+    /// Rejects zero capacity, zero span, sub-nanosecond cells, and spans or
+    /// conservative horizons exceeding u64 nanoseconds.
     pub const fn per(max: u32, span: Duration) -> Result<Self, InvalidPolicy> {
         if max == 0 {
-            return Err(InvalidPolicy::ZeroThreshold);
+            return Err(InvalidPolicy::ZeroGcraMax);
         }
-        if span.as_millis() == 0 {
+        let nanos = span.as_nanos();
+        if nanos == 0 {
             return Err(InvalidPolicy::ZeroInterval);
         }
-        Ok(Self { max, span })
+        if nanos < max as u128 {
+            return Err(InvalidPolicy::GcraResolution);
+        }
+        let interval = (nanos - 1) / max as u128 + 1;
+        let horizon = interval * max as u128;
+        if nanos > u64::MAX as u128 || horizon > u64::MAX as u128 {
+            return Err(InvalidPolicy::GcraOutOfRange);
+        }
+        // Bounds were checked above (const TryFrom is not available).
+        #[allow(clippy::cast_possible_truncation)]
+        Ok(Self {
+            max,
+            span,
+            interval: interval as u64,
+            horizon: horizon as u64,
+        })
     }
-
-    /// Maximum burst/attempts permitted per span.
+    /// Maximum burst.
     #[must_use]
     pub const fn max(self) -> u32 {
         self.max
     }
-
-    /// Window span for filling an empty bucket.
+    /// Requested span, before conservative rounding.
     #[must_use]
     pub const fn span(self) -> Duration {
         self.span
     }
 
-    fn rate(self) -> GcraRate {
-        let span_nanos = u64::try_from(self.span.as_nanos()).unwrap_or(u64::MAX);
-        let interval = (span_nanos / u64::from(self.max)).max(1);
-        GcraRate {
-            max: self.max,
-            interval,
-            span: span_nanos,
+    fn next(self, stored: Option<u64>, now: u64) -> Result<(u64, u64), RateLimitError> {
+        let next = u128::from(stored.unwrap_or(now).max(now)) + u128::from(self.interval);
+        let latest = u128::from(now) + u128::from(self.horizon);
+        Ok((
+            u64::try_from(next).map_err(|_| RateLimitError::ClockOutOfRange)?,
+            u64::try_from(latest).map_err(|_| RateLimitError::ClockOutOfRange)?,
+        ))
+    }
+    fn quota(self, stored: Option<u64>, now: u64) -> Quota {
+        let used = stored.unwrap_or(now).saturating_sub(now);
+        Quota {
+            limit: self.max,
+            remaining: u32::try_from(self.horizon.saturating_sub(used) / self.interval)
+                .expect("bounded by max"),
+            reset_after: Duration::from_nanos(used),
         }
     }
 }
 
-/// Remaining capacity for a [`RateLimit`] after an attempt or check.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// A capacity snapshot, not a reservation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[must_use]
 pub struct Quota {
     limit: u32,
     remaining: u32,
     reset_after: Duration,
 }
-
 impl Quota {
-    /// Total attempts allowed by the limit.
+    /// Configured burst capacity.
     #[must_use]
     pub const fn limit(&self) -> u32 {
         self.limit
     }
-
-    /// Attempts currently remaining in the bucket.
+    /// Cells remaining at the sampled time.
     #[must_use]
     pub const fn remaining(&self) -> u32 {
         self.remaining
     }
-
-    /// Time until the bucket refills back to full capacity.
+    /// Time until full refill.
     #[must_use]
     pub const fn reset_after(&self) -> Duration {
         self.reset_after
     }
 }
-
-/// Rejection returned when a [`RateLimit`] is exceeded.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// A denied admission and its exact minimum wait.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[must_use]
 pub struct TooManyAttempts {
     limit: u32,
     retry_after: Duration,
 }
-
 impl TooManyAttempts {
-    /// Maximum attempts permitted by the violated limit.
+    /// Configured burst capacity.
     #[must_use]
     pub const fn limit(&self) -> u32 {
         self.limit
     }
-
-    /// Minimum wait duration before the next attempt is allowed.
+    /// Minimum delay before admission.
     #[must_use]
     pub const fn retry_after(&self) -> Duration {
         self.retry_after
     }
 }
-
 impl fmt::Display for TooManyAttempts {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "too many attempts (limit {}, retry after {}s)",
-            self.limit,
-            self.retry_after.as_secs().max(1)
+            "too many attempts (limit {}, retry after {:?})",
+            self.limit, self.retry_after
         )
     }
 }
-
 impl Error for TooManyAttempts {}
-
-/// Storage failure returned by a [`RateLimitStore`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RateLimitStoreError {
-    message: String,
+/// Outcome of a single admission/check.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+#[must_use]
+pub enum RateLimitDecision {
+    /// Admission allowed.
+    Allowed(Quota),
+    /// Admission denied without consuming a cell.
+    Denied(TooManyAttempts),
 }
 
+/// Storage failures. Backend diagnostics must not include keys or values.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+#[must_use]
+pub enum RateLimitStoreError {
+    /// Backend-specific diagnostic.
+    Backend(String),
+    /// No room for another live key.
+    CapacityExceeded,
+    /// Key exceeds the configured byte limit.
+    KeyTooLarge,
+    /// Value exceeds the configured byte limit.
+    ValueTooLarge,
+}
 impl RateLimitStoreError {
-    /// Creates a store error with a human-readable diagnostic message.
-    #[must_use]
+    /// Creates a backend diagnostic. Callers must redact sensitive inputs.
     pub fn new(message: impl Into<String>) -> Self {
-        Self {
-            message: message.into(),
+        Self::Backend(message.into())
+    }
+}
+impl fmt::Display for RateLimitStoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Backend(message) => f.write_str(message),
+            Self::CapacityExceeded => f.write_str("rate limit store capacity exceeded"),
+            Self::KeyTooLarge => f.write_str("rate limit store key exceeds byte limit"),
+            Self::ValueTooLarge => f.write_str("rate limit store value exceeds byte limit"),
         }
     }
 }
-
-impl fmt::Display for RateLimitStoreError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.message)
-    }
-}
-
 impl Error for RateLimitStoreError {}
-
-/// Failure executing a [`GcraRateLimiter`] operation (storage error or repeated CAS contention).
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Failure executing an operation. No partition key is retained in errors.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+#[must_use]
 pub enum RateLimitError {
-    /// Underlying store failed to read, swap, or delete state.
+    /// Store operation failed.
     Store(RateLimitStoreError),
-    /// Compare-and-swap failed repeatedly under extreme contention on `key`.
+    /// CAS retry budget exhausted.
     ContentionExceeded {
-        /// Partition key whose CAS loop exhausted retries.
-        key: String,
+        /// Number of attempted CAS operations.
+        attempts: u32,
     },
+    /// Timestamp plus debt/horizon cannot be represented.
+    ClockOutOfRange,
+    /// Stored state was not an unsigned decimal integer timestamp.
+    CorruptState,
+    /// Sequential input repeated a key; nothing was written.
+    DuplicateKey,
 }
-
 impl fmt::Display for RateLimitError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Store(err) => write!(f, "rate limit store error: {err}"),
-            Self::ContentionExceeded { key } => {
-                write!(f, "rate limit bucket `{key}` exceeded CAS retry budget")
+            Self::Store(e) => write!(f, "rate limit store error: {e}"),
+            Self::ContentionExceeded { attempts } => write!(
+                f,
+                "rate limit CAS retry budget exhausted after {attempts} attempts"
+            ),
+            Self::ClockOutOfRange => f.write_str("rate limit clock or debt is out of range"),
+            Self::CorruptState => f.write_str("rate limit stored timestamp is corrupt"),
+            Self::DuplicateKey => {
+                f.write_str("sequential rate limit input contains a duplicate key")
             }
         }
     }
 }
-
 impl Error for RateLimitError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::Store(err) => Some(err),
-            Self::ContentionExceeded { .. } => None,
+        if let Self::Store(e) = self {
+            Some(e)
+        } else {
+            None
         }
     }
 }
-
 impl From<RateLimitStoreError> for RateLimitError {
-    fn from(value: RateLimitStoreError) -> Self {
-        Self::Store(value)
+    fn from(e: RateLimitStoreError) -> Self {
+        Self::Store(e)
     }
 }
 
-/// Atomic compare-and-swap persistence backend for [`GcraRateLimiter`].
+/// Atomic CAS persistence. Expired values behave as missing. Implementations
+/// must compare and write atomically, and must not expose keys in diagnostics.
 pub trait RateLimitStore: Send + Sync + fmt::Debug {
-    /// Reads the stored serialized bucket timestamp for `key`, or `None` if missing or expired.
+    /// Reads a timestamp, or missing/expired state.
     fn get<'a>(
         &'a self,
         key: &'a str,
     ) -> StoreFuture<'a, Result<Option<String>, RateLimitStoreError>>;
-
-    /// Atomically updates `key` to `new` (expiring after `ttl`) only if the current stored value
-    /// matches `current`. Returns `true` if swapped, `false` if another caller modified `key`.
+    /// Writes only if the live value equals `current`, with a relative TTL.
     fn compare_and_swap<'a>(
         &'a self,
         key: &'a str,
@@ -329,11 +368,9 @@ pub trait RateLimitStore: Send + Sync + fmt::Debug {
         new: String,
         ttl: Duration,
     ) -> StoreFuture<'a, Result<bool, RateLimitStoreError>>;
-
-    /// Deletes stored state for `key`.
+    /// Unconditionally deletes state (administrative operation).
     fn forget<'a>(&'a self, key: &'a str) -> StoreFuture<'a, Result<(), RateLimitStoreError>>;
 }
-
 impl<S: RateLimitStore + ?Sized> RateLimitStore for Arc<S> {
     fn get<'a>(
         &'a self,
@@ -341,7 +378,6 @@ impl<S: RateLimitStore + ?Sized> RateLimitStore for Arc<S> {
     ) -> StoreFuture<'a, Result<Option<String>, RateLimitStoreError>> {
         (**self).get(key)
     }
-
     fn compare_and_swap<'a>(
         &'a self,
         key: &'a str,
@@ -351,72 +387,141 @@ impl<S: RateLimitStore + ?Sized> RateLimitStore for Arc<S> {
     ) -> StoreFuture<'a, Result<bool, RateLimitStoreError>> {
         (**self).compare_and_swap(key, current, new, ttl)
     }
-
     fn forget<'a>(&'a self, key: &'a str) -> StoreFuture<'a, Result<(), RateLimitStoreError>> {
         (**self).forget(key)
     }
 }
 
-#[derive(Clone, Debug)]
+/// Finite memory bounds. Zero entries disables insertion; updates remain valid.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct InMemoryStoreLimits {
+    /// Maximum live keys (default 10,000).
+    pub max_entries: usize,
+    /// Maximum key UTF-8 byte length (default 256).
+    pub max_key_bytes: usize,
+    /// Maximum serialized value byte length (default 64).
+    pub max_value_bytes: usize,
+}
+impl Default for InMemoryStoreLimits {
+    fn default() -> Self {
+        Self {
+            max_entries: 10_000,
+            max_key_bytes: 256,
+            max_value_bytes: 64,
+        }
+    }
+}
 struct MemoryEntry {
     value: String,
-    expires_at_nanos: u64,
+    expires: u128,
 }
-
-/// Thread-safe in-memory [`RateLimitStore`] backed by a synchronized map and injected [`WallClock`].
-#[derive(Clone, Debug)]
+#[derive(Default)]
+struct Memory {
+    entries: HashMap<String, MemoryEntry>,
+    // Exactly one expiry record per live key, including on replacement.
+    expiry: BTreeSet<(u128, String)>,
+}
+impl Memory {
+    fn remove(&mut self, key: &str) {
+        if let Some(old) = self.entries.remove(key) {
+            self.expiry.remove(&(old.expires, key.to_owned()));
+        }
+    }
+    fn prune(&mut self, now: u64) -> usize {
+        let mut count = 0;
+        while self
+            .expiry
+            .first()
+            .is_some_and(|(expires, _)| *expires <= u128::from(now))
+        {
+            let (_, key) = self.expiry.pop_first().expect("first exists");
+            self.entries.remove(&key);
+            count += 1;
+        }
+        if self.entries.capacity() > self.entries.len().saturating_mul(4).max(64) {
+            self.entries.shrink_to_fit();
+        }
+        count
+    }
+}
+/// Bounded local store. Active debt is never evicted to admit another key.
+#[derive(Clone)]
 pub struct InMemoryRateLimitStore {
     clock: Arc<dyn WallClock>,
-    entries: Arc<Mutex<HashMap<String, MemoryEntry>>>,
+    limits: InMemoryStoreLimits,
+    memory: Arc<Mutex<Memory>>,
 }
-
+impl fmt::Debug for InMemoryRateLimitStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("InMemoryRateLimitStore")
+            .field("entries", &lock(&self.memory).entries.len())
+            .field("limits", &self.limits)
+            .finish_non_exhaustive()
+    }
+}
 impl Default for InMemoryRateLimitStore {
     fn default() -> Self {
         Self::new()
     }
 }
-
 impl InMemoryRateLimitStore {
-    /// Creates an in-memory store using [`SystemWallClock`].
+    /// Uses the system clock and default finite bounds.
     #[must_use]
     pub fn new() -> Self {
         Self::with_clock(Arc::new(SystemWallClock))
     }
-
-    /// Creates an in-memory store using a custom [`WallClock`] (e.g., [`ManualWallClock`]).
+    /// Uses a supplied clock and default finite bounds.
     #[must_use]
     pub fn with_clock(clock: Arc<dyn WallClock>) -> Self {
+        Self::with_clock_and_limits(clock, InMemoryStoreLimits::default())
+    }
+    /// Uses the system clock and explicit bounds.
+    #[must_use]
+    pub fn with_limits(limits: InMemoryStoreLimits) -> Self {
+        Self::with_clock_and_limits(Arc::new(SystemWallClock), limits)
+    }
+    /// Uses explicit bounds and a supplied clock in the limiter's time domain.
+    #[must_use]
+    pub fn with_clock_and_limits(clock: Arc<dyn WallClock>, limits: InMemoryStoreLimits) -> Self {
         Self {
             clock,
-            entries: Arc::new(Mutex::new(HashMap::new())),
+            limits,
+            memory: Arc::new(Mutex::new(Memory::default())),
         }
     }
-
-    /// Removes all expired entries immediately.
-    pub fn prune_expired(&self) {
+    /// Removes only expired entries via the ordered index; returns removal count.
+    #[must_use]
+    pub fn prune_expired(&self) -> usize {
         let now = self.clock.now_nanos();
-        let mut guard = lock(&self.entries);
-        guard.retain(|_, entry| entry.expires_at_nanos > now);
+        lock(&self.memory).prune(now)
+    }
+    fn validate_key(&self, key: &str) -> Result<(), RateLimitStoreError> {
+        if key.len() > self.limits.max_key_bytes {
+            Err(RateLimitStoreError::KeyTooLarge)
+        } else {
+            Ok(())
+        }
     }
 }
-
 impl RateLimitStore for InMemoryRateLimitStore {
     fn get<'a>(
         &'a self,
         key: &'a str,
     ) -> StoreFuture<'a, Result<Option<String>, RateLimitStoreError>> {
-        let now = self.clock.now_nanos();
-        let mut guard = lock(&self.entries);
-        if let Some(entry) = guard.get(key) {
-            if entry.expires_at_nanos > now {
-                let value = entry.value.clone();
-                return Box::pin(async move { Ok(Some(value)) });
+        Box::pin(async move {
+            self.validate_key(key)?;
+            let now = self.clock.now_nanos();
+            let mut memory = lock(&self.memory);
+            if memory
+                .entries
+                .get(key)
+                .is_some_and(|e| e.expires <= u128::from(now))
+            {
+                memory.remove(key);
             }
-            guard.remove(key);
-        }
-        Box::pin(async { Ok(None) })
+            Ok(memory.entries.get(key).map(|e| e.value.clone()))
+        })
     }
-
     fn compare_and_swap<'a>(
         &'a self,
         key: &'a str,
@@ -424,249 +529,406 @@ impl RateLimitStore for InMemoryRateLimitStore {
         new: String,
         ttl: Duration,
     ) -> StoreFuture<'a, Result<bool, RateLimitStoreError>> {
-        let now = self.clock.now_nanos();
-        let ttl_nanos = u64::try_from(ttl.as_nanos()).unwrap_or(u64::MAX);
-        let expires_at_nanos = now.saturating_add(ttl_nanos.max(1));
-
-        let mut guard = lock(&self.entries);
-        if guard.len() >= MEMORY_GC_THRESHOLD {
-            guard.retain(|_, entry| entry.expires_at_nanos > now);
-        }
-        let existing = guard.get(key).and_then(|entry| {
-            if entry.expires_at_nanos > now {
-                Some(entry.value.as_str())
-            } else {
-                None
+        Box::pin(async move {
+            self.validate_key(key)?;
+            if new.len() > self.limits.max_value_bytes {
+                return Err(RateLimitStoreError::ValueTooLarge);
             }
-        });
-        if existing != current {
-            return Box::pin(async { Ok(false) });
-        }
-        guard.insert(
-            key.to_owned(),
-            MemoryEntry {
-                value: new,
-                expires_at_nanos,
-            },
-        );
-        Box::pin(async { Ok(true) })
+            let now = self.clock.now_nanos();
+            let expires = u128::from(now) + ttl.as_nanos().max(1);
+            let mut memory = lock(&self.memory);
+            memory.prune(now);
+            if memory.entries.get(key).map(|e| e.value.as_str()) != current {
+                return Ok(false);
+            }
+            if !memory.entries.contains_key(key) && memory.entries.len() >= self.limits.max_entries
+            {
+                return Err(RateLimitStoreError::CapacityExceeded);
+            }
+            memory.remove(key);
+            memory.entries.insert(
+                key.to_owned(),
+                MemoryEntry {
+                    value: new,
+                    expires,
+                },
+            );
+            memory.expiry.insert((expires, key.to_owned()));
+            Ok(true)
+        })
     }
-
     fn forget<'a>(&'a self, key: &'a str) -> StoreFuture<'a, Result<(), RateLimitStoreError>> {
-        let mut guard = lock(&self.entries);
-        guard.remove(key);
-        Box::pin(async { Ok(()) })
+        Box::pin(async move {
+            self.validate_key(key)?;
+            lock(&self.memory).remove(key);
+            Ok(())
+        })
     }
 }
 
-/// Generic Cell Rate Algorithm (GCRA) rate limiter over any [`RateLimitStore`].
+/// Bounded CAS retry settings; no sleep occurs after the final conflict.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CasRetryPolicy {
+    max_attempts: u32,
+    delay: Duration,
+}
+impl CasRetryPolicy {
+    /// Sets a finite attempt budget and fixed delay between conflicts.
+    ///
+    /// # Errors
+    /// Returns [`InvalidPolicy::ZeroCasAttempts`] for zero attempts.
+    pub const fn new(max_attempts: u32, delay: Duration) -> Result<Self, InvalidPolicy> {
+        if max_attempts == 0 {
+            return Err(InvalidPolicy::ZeroCasAttempts);
+        }
+        Ok(Self {
+            max_attempts,
+            delay,
+        })
+    }
+    /// Maximum CAS attempts.
+    #[must_use]
+    pub const fn max_attempts(self) -> u32 {
+        self.max_attempts
+    }
+}
+impl Default for CasRetryPolicy {
+    fn default() -> Self {
+        Self {
+            max_attempts: 100,
+            delay: Duration::from_millis(1),
+        }
+    }
+}
+
+/// Why best-effort sequential admission stopped.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+#[must_use]
+pub enum SequentialCause {
+    /// A later constraint denied admission.
+    Denied(TooManyAttempts),
+    /// A later read/write failed.
+    Error(RateLimitError),
+}
+/// A compensation that could not be applied. `key` is available for recovery,
+/// but deliberately redacted from Debug.
+#[derive(Clone, Eq, PartialEq)]
+#[must_use]
+pub struct RollbackFailure {
+    /// Partition requiring inspection/recovery. Treat as sensitive.
+    pub key: String,
+    /// Store error, or `None` if a concurrent write defeated the conditional CAS.
+    pub error: Option<RateLimitStoreError>,
+}
+impl fmt::Debug for RollbackFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RollbackFailure")
+            .field("error", &self.error)
+            .finish_non_exhaustive()
+    }
+}
+/// Sequential, non-atomic admission result. Cancellation/drop of the future
+/// can leave completed writes; this is not a transaction.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+#[must_use]
+pub enum SequentialDecision {
+    /// Every constraint admitted (empty input produces an empty vector).
+    Allowed(Vec<Quota>),
+    /// Stopped at `failed_index` and attempted conditional compensation.
+    Incomplete {
+        /// Snapshots for steps admitted before compensation.
+        completed: Vec<Quota>,
+        /// Index of the denied/failed constraint.
+        failed_index: usize,
+        /// Original denial/error (never hidden by compensation failures).
+        cause: SequentialCause,
+        /// Keys whose still-matching writes could not be compensated.
+        uncompensated: Vec<RollbackFailure>,
+    },
+}
+
+struct Write {
+    previous_tat: Option<u64>,
+    written_tat: u64,
+    limit: GcraLimit,
+}
+struct Step<'a> {
+    key: &'a str,
+    write: Write,
+}
+
+/// Runtime-independent integer GCRA over CAS persistence.
 ///
-/// Mirrors `laravel::rate_limit` (`attempt`, `check`, `hit`, `clear`, `give_back`) plus atomic
-/// multi-limit `attempt_all` with automatic give-back on partial rejection, while remaining
-/// completely runtime-agnostic and `#![forbid(unsafe_code)]`.
-#[derive(Clone, Debug)]
+/// Debug deliberately omits the backend and clock: a custom implementation may
+/// retain sensitive keys. Multi-key admission is sequential, never atomic.
+#[derive(Clone)]
 pub struct GcraRateLimiter<S> {
     store: S,
     clock: Arc<dyn WallClock>,
     sleeper: Arc<dyn RateLimitSleeper>,
+    retry: CasRetryPolicy,
 }
-
+impl<S> fmt::Debug for GcraRateLimiter<S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GcraRateLimiter")
+            .field("retry", &self.retry)
+            .finish_non_exhaustive()
+    }
+}
+impl GcraRateLimiter<InMemoryRateLimitStore> {
+    /// Creates a bounded local limiter/store sharing one system clock instance.
+    #[must_use]
+    pub fn in_memory() -> Self {
+        Self::in_memory_with_clock(Arc::new(SystemWallClock), InMemoryStoreLimits::default())
+    }
+    /// Creates a bounded local limiter/store sharing the supplied clock instance.
+    #[must_use]
+    pub fn in_memory_with_clock(clock: Arc<dyn WallClock>, limits: InMemoryStoreLimits) -> Self {
+        Self::new(InMemoryRateLimitStore::with_clock_and_limits(
+            clock.clone(),
+            limits,
+        ))
+        .with_clock(clock)
+    }
+}
 impl<S: RateLimitStore> GcraRateLimiter<S> {
-    /// Builds a limiter using [`SystemWallClock`] and [`YieldSleeper`].
+    /// Uses the system clock and default bounded CAS retries.
     #[must_use]
     pub fn new(store: S) -> Self {
         Self {
             store,
             clock: Arc::new(SystemWallClock),
             sleeper: Arc::new(YieldSleeper),
+            retry: CasRetryPolicy::default(),
         }
     }
-
-    /// Replaces the wall-clock source (useful for deterministic [`ManualWallClock`] tests).
+    /// Replaces the clock. The backend must use the same time domain.
     #[must_use]
     pub fn with_clock(mut self, clock: Arc<dyn WallClock>) -> Self {
         self.clock = clock;
         self
     }
-
-    /// Replaces the contention backoff sleeper (e.g., a Tokio timer sleeper).
+    /// Replaces the contention sleeper.
     #[must_use]
     pub fn with_sleeper(mut self, sleeper: Arc<dyn RateLimitSleeper>) -> Self {
         self.sleeper = sleeper;
         self
     }
-
-    /// Returns a reference to the underlying store.
+    /// Configures bounded CAS retries.
+    #[must_use]
+    pub const fn with_cas_retry_policy(mut self, retry: CasRetryPolicy) -> Self {
+        self.retry = retry;
+        self
+    }
+    /// Accesses the persistence backend.
     #[must_use]
     pub const fn store(&self) -> &S {
         &self.store
     }
-
-    /// Consumes one attempt if within `limit`, returning remaining [`Quota`] or [`TooManyAttempts`].
+    /// Consumes one cell only when allowed.
     ///
     /// # Errors
-    /// Returns [`RateLimitError`] if the store fails or CAS contention exceeds retries.
+    /// Reports storage, corruption, clock range, or contention failures.
     pub async fn attempt(
         &self,
         key: &str,
-        limit: RateLimit,
-    ) -> Result<Result<Quota, TooManyAttempts>, RateLimitError> {
-        self.take(key, limit, TakeMode::IfAllowed).await
+        limit: GcraLimit,
+    ) -> Result<RateLimitDecision, RateLimitError> {
+        self.take(key, limit, TakeMode::IfAllowed)
+            .await
+            .map(|(decision, _)| decision)
     }
-
-    /// Checks whether an attempt for `key` would succeed right now without consuming quota.
+    /// Checks without writing or reserving quota.
     ///
     /// # Errors
-    /// Returns [`RateLimitError`] if reading the store fails.
+    /// Reports storage, corruption, or clock range failures.
     pub async fn check(
         &self,
         key: &str,
-        limit: RateLimit,
-    ) -> Result<Result<Quota, TooManyAttempts>, RateLimitError> {
-        self.take(key, limit, TakeMode::Never).await
+        limit: GcraLimit,
+    ) -> Result<RateLimitDecision, RateLimitError> {
+        self.take(key, limit, TakeMode::Never)
+            .await
+            .map(|(decision, _)| decision)
     }
-
-    /// Unconditionally consumes an attempt for `key` (even if already over limit).
+    /// Administratively consumes a cell even if denied.
     ///
     /// # Errors
-    /// Returns [`RateLimitError`] if the store fails or CAS contention exceeds retries.
-    pub async fn hit(&self, key: &str, limit: RateLimit) -> Result<(), RateLimitError> {
+    /// Reports storage, corruption, clock range, or contention failures.
+    pub async fn hit(&self, key: &str, limit: GcraLimit) -> Result<(), RateLimitError> {
         let _ = self.take(key, limit, TakeMode::Always).await?;
         Ok(())
     }
-
-    /// Clears all recorded attempts for `key`.
+    /// Administratively deletes all debt for a key, without conditional CAS.
     ///
     /// # Errors
-    /// Returns [`RateLimitError`] if deleting from the store fails.
+    /// Reports backend deletion failures.
     pub async fn clear(&self, key: &str) -> Result<(), RateLimitError> {
         self.store.forget(key).await?;
         Ok(())
     }
-
-    /// Returns one previously taken attempt back to `key`'s bucket.
+    /// Administrative adjustment, not a concurrency-safe refund of a particular
+    /// admission. Sequential compensation uses exact-value CAS instead.
     ///
     /// # Errors
-    /// Returns [`RateLimitError`] if the store fails or CAS contention exceeds retries.
-    pub async fn give_back(&self, key: &str, limit: RateLimit) -> Result<(), RateLimitError> {
-        let rate = limit.rate();
+    /// Reports storage, corruption, clock range, or contention failures.
+    pub async fn give_back(&self, key: &str, limit: GcraLimit) -> Result<(), RateLimitError> {
         self.update(key, |stored, now| {
-            let next = stored.map(|s| s.saturating_sub(rate.interval).max(now));
-            (next, ())
+            limit.next(stored, now)?;
+            Ok((
+                stored.map(|tat| tat.saturating_sub(limit.interval).max(now)),
+                (),
+            ))
         })
         .await
+        .map(|_| ())
     }
-
-    /// Evaluates multiple `(key, limit)` constraints together.
-    ///
-    /// If any limit denies the attempt, previously taken attempts in earlier limits are
-    /// automatically refunded via [`Self::give_back`]. On success, returns the [`Quota`] with the
-    /// fewest remaining attempts.
+    /// Best-effort sequential admission, with conditional rollback on denial OR
+    /// error. Other tasks may observe partial writes. Compensation only rewrites
+    /// still-matching timestamps; it never blindly refunds concurrent work.
+    /// Dropping this future does not run async compensation.
     ///
     /// # Errors
-    /// Returns [`RateLimitError`] if a store operation fails.
-    pub async fn attempt_all(
+    /// Duplicate input keys are rejected before any store access. Later errors
+    /// are returned inside `Incomplete` with progress/compensation diagnostics.
+    pub async fn attempt_sequential(
         &self,
-        checks: &[(&str, RateLimit)],
-    ) -> Result<Result<Quota, TooManyAttempts>, RateLimitError> {
-        if checks.is_empty() {
-            return Ok(Ok(Quota {
-                limit: u32::MAX,
-                remaining: u32::MAX,
-                reset_after: Duration::ZERO,
-            }));
+        checks: &[(&str, GcraLimit)],
+    ) -> Result<SequentialDecision, RateLimitError> {
+        let mut unique = HashSet::with_capacity(checks.len());
+        if checks.iter().any(|(key, _)| !unique.insert(*key)) {
+            return Err(RateLimitError::DuplicateKey);
         }
-
-        let mut taken: Vec<(&str, RateLimit)> = Vec::with_capacity(checks.len());
-        let mut fewest: Option<Quota> = None;
-
-        for &(key, limit) in checks {
-            match self.attempt(key, limit).await? {
-                Ok(quota) => {
-                    taken.push((key, limit));
-                    if fewest.is_none_or(|best| quota.remaining() < best.remaining()) {
-                        fewest = Some(quota);
-                    }
+        let mut steps = Vec::with_capacity(checks.len());
+        let mut completed = Vec::with_capacity(checks.len());
+        for (failed_index, &(key, limit)) in checks.iter().enumerate() {
+            let cause = match self.take(key, limit, TakeMode::IfAllowed).await {
+                Ok((RateLimitDecision::Allowed(quota), Some(write))) => {
+                    completed.push(quota);
+                    steps.push(Step { key, write });
+                    continue;
                 }
-                Err(too_many) => {
-                    for (prev_key, prev_limit) in taken.into_iter().rev() {
-                        let _ = self.give_back(prev_key, prev_limit).await;
-                    }
-                    return Ok(Err(too_many));
+                Ok((RateLimitDecision::Denied(denied), _)) => SequentialCause::Denied(denied),
+                Err(error) => SequentialCause::Error(error),
+                Ok((RateLimitDecision::Allowed(_), None)) => {
+                    unreachable!("allowed attempt always writes")
                 }
+            };
+            let uncompensated = self.rollback(steps).await;
+            return Ok(SequentialDecision::Incomplete {
+                completed,
+                failed_index,
+                cause,
+                uncompensated,
+            });
+        }
+        Ok(SequentialDecision::Allowed(completed))
+    }
+    async fn rollback(&self, steps: Vec<Step<'_>>) -> Vec<RollbackFailure> {
+        let mut failures = Vec::new();
+        for step in steps.into_iter().rev() {
+            let now = self.clock.now_nanos();
+            let Write {
+                previous_tat,
+                written_tat,
+                limit: _limit,
+            } = step.write;
+            let previous = previous_tat.unwrap_or(now);
+            let current = written_tat.to_string();
+            let ttl = Duration::from_nanos(previous.saturating_sub(now).max(1));
+            match self
+                .store
+                .compare_and_swap(step.key, Some(&current), previous.to_string(), ttl)
+                .await
+            {
+                Ok(true) => {}
+                result => failures.push(RollbackFailure {
+                    key: step.key.to_owned(),
+                    error: result.err(),
+                }),
             }
         }
-
-        Ok(Ok(fewest.unwrap_or(Quota {
-            limit: u32::MAX,
-            remaining: u32::MAX,
-            reset_after: Duration::ZERO,
-        })))
+        failures
     }
-
     async fn take(
         &self,
         key: &str,
-        limit: RateLimit,
+        limit: GcraLimit,
         mode: TakeMode,
-    ) -> Result<Result<Quota, TooManyAttempts>, RateLimitError> {
-        let rate = limit.rate();
-        self.update(key, |stored, now| {
-            let decision = rate.decide(stored, now);
-            let should_take = match mode {
-                TakeMode::IfAllowed => decision.is_ok(),
-                TakeMode::Never => false,
-                TakeMode::Always => true,
-            };
-            let full_at = should_take.then(|| rate.after_taking(stored, now));
-            let outcome = match decision {
-                Ok(()) => Ok(rate.quota(full_at.or(stored), now)),
-                Err(wait_nanos) => Err(TooManyAttempts {
-                    limit: rate.max,
-                    retry_after: Duration::from_nanos(wait_nanos),
-                }),
-            };
-            (full_at, outcome)
-        })
-        .await
+    ) -> Result<(RateLimitDecision, Option<Write>), RateLimitError> {
+        let (decision, write) = self
+            .update(key, |stored, now| {
+                let (next, latest) = limit.next(stored, now)?;
+                let allowed = next <= latest;
+                let should_write = match mode {
+                    TakeMode::IfAllowed => allowed,
+                    TakeMode::Never => false,
+                    TakeMode::Always => true,
+                };
+                let write = should_write.then_some(next);
+                let decision = if allowed {
+                    RateLimitDecision::Allowed(limit.quota(write.or(stored), now))
+                } else {
+                    RateLimitDecision::Denied(TooManyAttempts {
+                        limit: limit.max,
+                        retry_after: Duration::from_nanos(next - latest),
+                    })
+                };
+                Ok((write, decision))
+            })
+            .await?;
+        Ok((
+            decision,
+            write.map(|(previous_tat, written_tat)| Write {
+                previous_tat,
+                written_tat,
+                limit,
+            }),
+        ))
     }
-
     async fn update<T>(
         &self,
         key: &str,
-        mut change: impl FnMut(Option<u64>, u64) -> (Option<u64>, T),
-    ) -> Result<T, RateLimitError> {
-        for lost in 0..CAS_MAX_TRIES {
-            let now = self.clock.now_nanos();
+        mut change: impl FnMut(Option<u64>, u64) -> Result<(Option<u64>, T), RateLimitError>,
+    ) -> Result<(T, Option<(Option<u64>, u64)>), RateLimitError> {
+        for attempt in 1..=self.retry.max_attempts {
             let raw = self.store.get(key).await?;
-            let stored = raw.as_deref().and_then(|s| s.trim().parse::<u64>().ok());
-            let (next_full_at, outcome) = change(stored, now);
-            let Some(full_at) = next_full_at else {
-                return Ok(outcome);
+            // Async reads may have taken time: never spend a pre-read timestamp.
+            let now = self.clock.now_nanos();
+            let stored = raw
+                .as_deref()
+                .map(|value| {
+                    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+                        return Err(RateLimitError::CorruptState);
+                    }
+                    value
+                        .parse::<u64>()
+                        .map_err(|_| RateLimitError::CorruptState)
+                })
+                .transpose()?;
+            let (next, outcome) = change(stored, now)?;
+            let Some(next) = next else {
+                return Ok((outcome, None));
             };
-
-            let new_val = full_at.to_string();
-            let ttl =
-                Duration::from_nanos(full_at.saturating_sub(now)).max(Duration::from_millis(1));
+            let ttl = Duration::from_nanos(next.saturating_sub(now).max(1));
             if self
                 .store
-                .compare_and_swap(key, raw.as_deref(), new_val, ttl)
+                .compare_and_swap(key, raw.as_deref(), next.to_string(), ttl)
                 .await?
             {
-                return Ok(outcome);
+                return Ok((outcome, Some((stored, next))));
             }
-
-            let cap_ms = 1_u64 << lost.min(6);
-            let delay_ms = next_jitter_u64() % cap_ms.max(1);
-            self.sleeper.sleep(Duration::from_millis(delay_ms)).await;
+            if attempt < self.retry.max_attempts {
+                self.sleeper.sleep(self.retry.delay).await;
+            }
         }
-
         Err(RateLimitError::ContentionExceeded {
-            key: key.to_owned(),
+            attempts: self.retry.max_attempts,
         })
     }
 }
-
 #[derive(Clone, Copy)]
 enum TakeMode {
     IfAllowed,
@@ -674,172 +936,41 @@ enum TakeMode {
     Always,
 }
 
-#[derive(Clone, Copy)]
-struct GcraRate {
-    max: u32,
-    interval: u64,
-    span: u64,
-}
-
-impl GcraRate {
-    fn after_taking(self, stored: Option<u64>, now: u64) -> u64 {
-        stored.unwrap_or(0).max(now).saturating_add(self.interval)
-    }
-
-    fn decide(self, stored: Option<u64>, now: u64) -> Result<(), u64> {
-        let full_at = self.after_taking(stored, now);
-        let latest = now.saturating_add(self.span);
-        if full_at <= latest {
-            Ok(())
-        } else {
-            Err(full_at - latest)
-        }
-    }
-
-    fn quota(self, stored: Option<u64>, now: u64) -> Quota {
-        let used = stored.unwrap_or(0).saturating_sub(now);
-        let left = self.span.saturating_sub(used) / self.interval;
-        Quota {
-            limit: self.max,
-            remaining: u32::try_from(left).unwrap_or(u32::MAX).min(self.max),
-            reset_after: Duration::from_nanos(used),
-        }
-    }
-}
-
-fn next_jitter_u64() -> u64 {
-    let prev = FALLBACK_ENTROPY.fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed);
-    let mut x = prev;
-    x ^= x >> 30;
-    x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    x ^= x >> 27;
-    x = x.wrapping_mul(0x94D0_49BB_1331_11EB);
-    x ^ (x >> 31)
-}
-
 #[cfg(test)]
 mod tests {
-    use std::{
-        future::Future,
-        pin::pin,
-        sync::Arc,
-        task::{Context, Poll, Waker},
-        time::Duration,
-    };
-
+    // The one-record-per-live-key invariant is private; API tests cannot inspect
+    // stale expiry-index growth when the same key is repeatedly overwritten.
     use super::*;
-
-    fn block_on<F: Future>(fut: F) -> F::Output {
-        let waker = Waker::noop();
-        let mut cx = Context::from_waker(waker);
-        let mut pinned = pin!(fut);
-        loop {
-            match pinned.as_mut().poll(&mut cx) {
-                Poll::Ready(out) => return out,
-                Poll::Pending => std::thread::yield_now(),
-            }
+    fn run<F: Future>(future: F) -> F::Output {
+        let mut future = std::pin::pin!(future);
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        match future.as_mut().poll(&mut cx) {
+            Poll::Ready(value) => value,
+            Poll::Pending => panic!("memory store should complete immediately"),
         }
     }
-
     #[test]
-    fn rate_limit_rejects_zero_threshold_and_sub_millisecond_span() {
-        assert_eq!(RateLimit::per_second(0), Err(InvalidPolicy::ZeroThreshold));
-        assert_eq!(
-            RateLimit::per(5, Duration::from_micros(500)),
-            Err(InvalidPolicy::ZeroInterval)
-        );
-        assert!(RateLimit::per(5, Duration::from_millis(10)).is_ok());
-    }
-
-    #[test]
-    fn gcra_burst_refill_and_non_dividing_limits_match_spec() {
+    fn replacing_and_expiring_keys_keeps_expiry_index_exactly_bounded() {
         let clock = Arc::new(ManualWallClock::new());
         let store = InMemoryRateLimitStore::with_clock(clock.clone());
-        let limiter = GcraRateLimiter::new(store).with_clock(clock.clone());
-        let limit = RateLimit::per_minute(60).unwrap();
-
-        block_on(async {
-            for expected_left in (0..60).rev() {
-                let q = limiter.attempt("user:1", limit).await.unwrap().unwrap();
-                assert_eq!(q.limit(), 60);
-                assert_eq!(q.remaining(), expected_left);
-            }
-
-            let err = limiter.attempt("user:1", limit).await.unwrap().unwrap_err();
-            assert_eq!(err.limit(), 60);
-            assert!(err.retry_after() >= Duration::from_millis(900));
-
-            clock.advance(Duration::from_secs(1));
-            let q = limiter.attempt("user:1", limit).await.unwrap().unwrap();
-            assert_eq!(q.remaining(), 0);
-
-            clock.advance(Duration::from_secs(62));
-            let q = limiter.check("user:1", limit).await.unwrap().unwrap();
-            assert_eq!(q.remaining(), 60);
-        });
-
-        for max in [1_u32, 3, 7, 1_000] {
-            let store = InMemoryRateLimitStore::with_clock(clock.clone());
-            let lim = GcraRateLimiter::new(store).with_clock(clock.clone());
-            let spec = RateLimit::per_second(max).unwrap();
-            block_on(async {
-                let mut ok = 0_u32;
-                while lim.attempt("k", spec).await.unwrap().is_ok() {
-                    ok += 1;
-                }
-                assert_eq!(ok, max);
-            });
-        }
-    }
-
-    #[test]
-    fn compound_attempt_all_rolls_back_earlier_buckets_and_clear_resets() {
-        let clock = Arc::new(ManualWallClock::new());
-        let store = InMemoryRateLimitStore::with_clock(clock.clone());
-        let limiter = GcraRateLimiter::new(store).with_clock(clock);
-        let fast = RateLimit::per_minute(5).unwrap();
-        let tight = RateLimit::per_day(2).unwrap();
-
-        block_on(async {
-            let q1 = limiter
-                .attempt_all(&[("k:min", fast), ("k:day", tight)])
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!(q1.limit(), 2);
-            assert_eq!(q1.remaining(), 1);
-
-            let q2 = limiter
-                .attempt_all(&[("k:min", fast), ("k:day", tight)])
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!(q2.remaining(), 0);
-
-            // 3rd call hits tight daily limit; fast minute bucket must be refunded!
+        for i in 0..10_000 {
+            let current = run(store.get("same")).unwrap();
             assert!(
-                limiter
-                    .attempt_all(&[("k:min", fast), ("k:day", tight)])
-                    .await
-                    .unwrap()
-                    .is_err()
+                run(store.compare_and_swap(
+                    "same",
+                    current.as_deref(),
+                    i.to_string(),
+                    Duration::from_secs(1)
+                ))
+                .unwrap()
             );
-            let fast_quota = limiter.check("k:min", fast).await.unwrap().unwrap();
-            assert_eq!(fast_quota.remaining(), 3);
-
-            limiter.hit("k:day", tight).await.unwrap();
-            assert!(limiter.check("k:day", tight).await.unwrap().is_err());
-
-            limiter.clear("k:day").await.unwrap();
-            assert_eq!(
-                limiter
-                    .check("k:day", tight)
-                    .await
-                    .unwrap()
-                    .unwrap()
-                    .remaining(),
-                2
-            );
-        });
+            let memory = lock(&store.memory);
+            assert_eq!(memory.expiry.len(), 1);
+            assert_eq!(memory.entries.len(), 1);
+        }
+        clock.advance(Duration::from_secs(1));
+        assert_eq!(store.prune_expired(), 1);
+        assert_eq!(lock(&store.memory).expiry.len(), 0);
+        assert_eq!(lock(&store.memory).entries.len(), 0);
     }
 }

@@ -5,12 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::{
-    clock::Clock,
-    invalid::InvalidPolicy,
-    outcome::{Outcome, Reason},
-    sync_util::lock,
-};
+use crate::{clock::Clock, invalid::InvalidPolicy, outcome::Reason, sync_util::lock};
 
 /// Closed, open, or half-open.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -29,6 +24,7 @@ struct Inner {
     consecutive: u32,
     opened_at: Option<Instant>,
     probe: bool,
+    generation: u64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -45,6 +41,7 @@ impl Inner {
             consecutive: 0,
             opened_at: None,
             probe: false,
+            generation: 0,
         }
     }
 }
@@ -54,7 +51,7 @@ impl Inner {
 /// Shared state is [`std::sync`]. One value is one breaker. The crate does not
 /// grow a map of keys; the caller owns partitions and keeps that map bounded.
 ///
-/// An open breaker returns [`Outcome::Rejected`] and does not call the operation.
+/// An open breaker returns [`crate::Outcome::Rejected`] and does not call the operation.
 /// After the break duration, one half-open probe is admitted. A successful probe
 /// closes the breaker. A handled failure on that probe opens it again. Caller
 /// cancellation is not a failure and does not open the breaker.
@@ -121,11 +118,16 @@ impl CircuitBreaker {
         }
     }
 
-    pub(crate) fn admit(&self) -> Admit {
+    /// Admits an owned, non-cloneable call permit, or rejects while open/busy.
+    /// Transition events are captured atomically with the state change.
+    ///
+    /// # Errors
+    /// Returns [`BreakerRejected`] when no call may be admitted.
+    pub fn try_admit(&self) -> Result<BreakerPermit, BreakerRejected> {
         let now = self.clock.now();
         let mut inner = lock(&self.inner);
         match inner.phase {
-            Phase::Closed => Admit::Allowed(self.guard(false)),
+            Phase::Closed => Ok(self.guard(false, inner.generation, None)),
             Phase::Open => {
                 let elapsed = inner
                     .opened_at
@@ -133,82 +135,190 @@ impl CircuitBreaker {
                 if elapsed && !inner.probe {
                     inner.phase = Phase::HalfOpen;
                     inner.probe = true;
-                    Admit::Probe(self.guard(true))
+                    Ok(self.guard(true, inner.generation, Some(Reason::BreakerHalfOpen)))
                 } else {
-                    Admit::Rejected
+                    Err(BreakerRejected)
                 }
             }
             Phase::HalfOpen => {
                 if inner.probe {
-                    Admit::Rejected
+                    Err(BreakerRejected)
                 } else {
                     inner.probe = true;
-                    Admit::Probe(self.guard(true))
+                    Ok(self.guard(true, inner.generation, None))
                 }
             }
         }
     }
 
-    pub(crate) fn settle<T, E>(&self, guard: &mut Guard, outcome: &Outcome<T, E>, handled: bool) {
+    fn settle(&self, guard: &mut BreakerPermit, success: bool) -> Option<Reason> {
+        let now = self.clock.now();
         guard.settled = true;
         let mut inner = lock(&self.inner);
+        if guard.generation != inner.generation {
+            return None;
+        }
         if guard.probe {
+            if inner.phase != Phase::HalfOpen {
+                return None;
+            }
             inner.probe = false;
         }
-        if matches!(outcome, Outcome::Cancelled { .. }) {
-            return;
-        }
-        if matches!(outcome, Outcome::Success { .. }) {
+        if success {
             inner.consecutive = 0;
-            inner.phase = Phase::Closed;
-            inner.opened_at = None;
-            return;
-        }
-        if !handled {
-            return;
+            if guard.probe {
+                inner.phase = Phase::Closed;
+                inner.opened_at = None;
+                return Some(Reason::BreakerClosed);
+            }
+            return None;
         }
         inner.consecutive = inner.consecutive.saturating_add(1);
         if guard.probe || inner.consecutive >= self.threshold {
             inner.phase = Phase::Open;
-            inner.opened_at = Some(self.clock.now());
+            inner.opened_at = Some(now);
             inner.consecutive = 0;
+            inner.generation = inner
+                .generation
+                .checked_add(1)
+                .expect("breaker generation exhausted");
+            return Some(Reason::BreakerOpen);
         }
+        None
     }
 
-    fn guard(&self, probe: bool) -> Guard {
-        Guard {
-            inner: Arc::clone(&self.inner),
+    fn guard(&self, probe: bool, generation: u64, transition: Option<Reason>) -> BreakerPermit {
+        BreakerPermit {
+            breaker: self.clone(),
             probe,
             settled: false,
+            generation,
+            transition,
         }
     }
 }
 
-pub(crate) enum Admit {
-    Allowed(Guard),
-    Probe(Guard),
-    Rejected,
-}
+/// The breaker is open, or its half-open probe is already in flight.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[must_use]
+pub struct BreakerRejected;
 
-pub(crate) struct Guard {
-    inner: Arc<Mutex<Inner>>,
+impl std::fmt::Display for BreakerRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("circuit breaker rejected admission")
+    }
+}
+impl std::error::Error for BreakerRejected {}
+
+/// Owned admission. Settle once, or drop/ignore to release a probe neutrally.
+///
+/// Admission cannot be duplicated:
+///
+/// ```compile_fail
+/// use neotales_resilience::CircuitBreaker;
+/// use std::time::Duration;
+/// let breaker = CircuitBreaker::new(1, Duration::ZERO).unwrap();
+/// let permit = breaker.try_admit().unwrap();
+/// let duplicate = permit.clone();
+/// ```
+#[derive(Debug)]
+#[must_use = "settle the admission or drop it for neutral release"]
+pub struct BreakerPermit {
+    breaker: CircuitBreaker,
     probe: bool,
     settled: bool,
+    generation: u64,
+    transition: Option<Reason>,
 }
 
-impl Drop for Guard {
+impl BreakerPermit {
+    /// Transition caused by this admission, not a later state snapshot.
+    #[must_use]
+    pub const fn transition(&self) -> Option<Reason> {
+        self.transition
+    }
+    /// Whether this admission owns the half-open probe.
+    #[must_use]
+    pub const fn is_probe(&self) -> bool {
+        self.probe
+    }
+    /// Settles a success; stale admissions have no effect.
+    #[must_use]
+    pub fn success(mut self) -> Option<Reason> {
+        self.breaker.clone().settle(&mut self, true)
+    }
+    /// Settles a handled failure; stale admissions have no effect.
+    #[must_use]
+    pub fn failure(mut self) -> Option<Reason> {
+        self.breaker.clone().settle(&mut self, false)
+    }
+    /// Releases neutrally, without counting a failure or emitting a transition.
+    pub fn ignore(self) {}
+}
+
+impl Drop for BreakerPermit {
     fn drop(&mut self) {
         if self.probe && !self.settled {
-            lock(&self.inner).probe = false;
+            let mut inner = lock(&self.breaker.inner);
+            if self.generation == inner.generation {
+                inner.probe = false;
+            }
         }
     }
 }
 
-pub(crate) fn transition_reason(before: BreakerState, after: BreakerState) -> Option<Reason> {
-    match (before, after) {
-        (BreakerState::Open, BreakerState::HalfOpen) => Some(Reason::BreakerHalfOpen),
-        (_, BreakerState::Open) if before != BreakerState::Open => Some(Reason::BreakerOpen),
-        (_, BreakerState::Closed) if before != BreakerState::Closed => Some(Reason::BreakerClosed),
-        _ => None,
+const _: fn() = || {
+    fn assert_send<T: Send>() {}
+    assert_send::<BreakerPermit>();
+};
+
+#[cfg(test)]
+mod tests {
+    // An ancient probe cannot be kept alive through public consuming settlement;
+    // construct it privately to exercise the generation defense in Drop itself.
+    use super::*;
+    #[test]
+    fn stale_probe_drop_cannot_release_active_probe() {
+        let breaker = CircuitBreaker::new(1, Duration::ZERO).unwrap();
+        let _ = breaker.try_admit().unwrap().failure();
+        let mut stale = breaker.try_admit().unwrap();
+        // Retain the obsolete guard as if another epoch had already superseded it.
+        stale.settled = true;
+        assert_eq!(breaker.settle(&mut stale, false), Some(Reason::BreakerOpen));
+        stale.settled = false;
+        let active = breaker.try_admit().unwrap();
+        drop(stale);
+        assert!(breaker.try_admit().is_err());
+        assert_eq!(active.success(), Some(Reason::BreakerClosed));
+    }
+
+    struct ReentrantClock {
+        state: Mutex<Option<std::sync::Weak<Mutex<Inner>>>>,
+        now: Instant,
+    }
+    impl Clock for ReentrantClock {
+        fn now(&self) -> Instant {
+            if let Some(state) = lock(&self.state)
+                .as_ref()
+                .and_then(std::sync::Weak::upgrade)
+            {
+                assert!(
+                    state.try_lock().is_ok(),
+                    "injected clock called under breaker lock"
+                );
+            }
+            self.now
+        }
+    }
+    #[test]
+    fn admission_and_settlement_sample_injected_clock_outside_lock() {
+        let clock = Arc::new(ReentrantClock {
+            state: Mutex::new(None),
+            now: Instant::now(),
+        });
+        let breaker = CircuitBreaker::with_clock(1, Duration::ZERO, clock.clone()).unwrap();
+        *lock(&clock.state) = Some(Arc::downgrade(&breaker.inner));
+        let _ = breaker.try_admit().unwrap().failure();
+        let _ = breaker.try_admit().unwrap().success();
     }
 }

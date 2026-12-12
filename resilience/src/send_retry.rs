@@ -3,10 +3,7 @@
 use std::{
     future::{Future, poll_fn},
     pin::{Pin, pin},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicU32, Ordering},
-    },
+    sync::atomic::{AtomicBool, AtomicU32, Ordering},
     task::{Context, Poll},
     time::Duration,
 };
@@ -74,7 +71,7 @@ mod tests {
     use crate::Delay;
     use std::{
         future::{pending, ready},
-        sync::atomic::AtomicBool,
+        sync::{Arc, atomic::AtomicBool},
         task::{Context, Wake, Waker},
     };
 
@@ -742,7 +739,7 @@ where
     );
     let mut run = pin!(run);
     let mut timeout = pin!(timeout);
-    let mut registration = None;
+    let mut registration = crate::cancel::WakerRegistration::default();
     poll_fn(|cx| {
         if cancellation.is_cancelled() {
             return Poll::Ready(interrupted(
@@ -753,9 +750,8 @@ where
                 cancellation,
             ));
         }
-        let waker = cx.waker().clone();
-        registration = cancellation.listen(Arc::new(move || waker.wake_by_ref()));
-        if registration.is_none() {
+        registration.update(cancellation, cx.waker());
+        if cancellation.is_cancelled() {
             return Poll::Ready(interrupted(
                 run.as_mut(),
                 cx,
